@@ -1,0 +1,87 @@
+/**
+ * Cooldown bookkeeping.
+ *
+ * A provider rarely tells us how much quota is left, so "is this model usable"
+ * is inferred: a model that just failed is put on a cooldown, and repeated
+ * failures make that cooldown grow. A wrong guess costs one wasted request,
+ * which is why estimating is acceptable here.
+ */
+
+import { clampCooldownMs } from "./duration.ts";
+import type { Classification, Config, CooldownEntry, CooldownSource, Kind } from "./types.ts";
+
+/** Growth applied when a model fails again right after its cooldown expired. */
+const ESCALATION = [1, 5, 30, 360] as const;
+
+/**
+ * Build the cooldown for a model that just failed.
+ *
+ * The duration comes from the provider when it said so (`Retry-After`, or a
+ * delay in the body) and from the configured default otherwise. Consecutive
+ * failures multiply the default, so an underestimated daily limit converges to
+ * a long cooldown on its own instead of being retried every minute forever.
+ */
+export function nextCooldown(
+	classification: Classification,
+	previous: CooldownEntry | undefined,
+	config: Config,
+	now: number,
+): CooldownEntry {
+	const kind: Kind = classification.kind;
+	const failureCount = (previous?.failureCount ?? 0) + 1;
+
+	let source: CooldownSource = "default";
+	let ms: number;
+
+	if (classification.retryAfterMs !== undefined && classification.retryAfterMs > 0) {
+		source = classification.retryAfterSource ?? "body";
+		// A second of slack, so the next attempt lands after the window rather than on it.
+		ms = classification.retryAfterMs + 1000;
+	} else {
+		const base = kind === "hard-quota" ? config.defaultCooldownMs.hardQuota : config.defaultCooldownMs.transient;
+		ms = base * escalationFactor(failureCount);
+	}
+
+	return {
+		blockedUntil: now + clampCooldownMs(ms),
+		reason: kind,
+		source,
+		detail: classification.detail,
+		failureCount,
+		lastFailureAt: now,
+	};
+}
+
+function escalationFactor(failureCount: number): number {
+	const index = Math.min(failureCount, ESCALATION.length) - 1;
+	return ESCALATION[Math.max(index, 0)] ?? 1;
+}
+
+export function isBlocked(entry: CooldownEntry | undefined, now: number): boolean {
+	return entry !== undefined && entry.blockedUntil > now;
+}
+
+/**
+ * Drop expired records, but keep the failure count of a model that failed
+ * recently so escalation survives the cooldown it caused.
+ */
+export function pruneCooldowns(
+	cooldowns: Record<string, CooldownEntry>,
+	now: number,
+	memoryMs: number,
+): Record<string, CooldownEntry> {
+	const kept: Record<string, CooldownEntry> = {};
+	for (const [key, entry] of Object.entries(cooldowns)) {
+		if (entry.blockedUntil > now || now - entry.lastFailureAt < memoryMs) kept[key] = entry;
+	}
+	return kept;
+}
+
+/** Earliest moment any of the given models becomes usable again. */
+export function earliestUnblockAt(entries: CooldownEntry[]): number | undefined {
+	let earliest: number | undefined;
+	for (const entry of entries) {
+		if (earliest === undefined || entry.blockedUntil < earliest) earliest = entry.blockedUntil;
+	}
+	return earliest;
+}

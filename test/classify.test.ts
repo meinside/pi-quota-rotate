@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+	classifyQuota,
+	normalizeForDedup,
+	piWillRetry,
+	splitAnnotations,
+} from "../src/classify.ts";
+
+// Error texts in the shapes pi composes them: a status prefix plus the provider's
+// JSON body, or the SDK message when it already carried the body.
+const OPENAI_QUOTA =
+	'429: {"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}';
+const OPENAI_RATE_LIMIT =
+	'429: {"error":{"message":"Rate limit reached for gpt-4o in organization org-x on requests per min (RPM): Limit 500. Please try again in 120ms.","type":"requests","code":"rate_limit_exceeded"}}';
+const GROQ_DAILY =
+	'429: {"error":{"message":"Rate limit reached for model `llama-3.3-70b` in organization org-x service tier on tokens per day (TPD): Limit 100000, Used 100000. Please try again in 41m30s.","type":"tokens","code":"rate_limit_exceeded"}}';
+const GOOGLE_QUOTA =
+	'429: {"error":{"code":429,"message":"You exceeded your current quota. Please migrate to Gemini 2.0 Flash Preview.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generate_content_free_tier_requests","quotaId":"GenerateRequestsPerDayPerProjectPerModel"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"38s"}]}}';
+const ANTHROPIC_RATE_LIMIT =
+	'429: {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}';
+const ANTHROPIC_CREDITS =
+	'400: {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}';
+const OVERFLOW =
+	'400: {"error":{"message":"This model\'s maximum context length is 128000 tokens.","code":"context_length_exceeded"}}';
+const BAD_KEY = '401: {"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}';
+const SERVER_ERROR = '503: {"error":{"message":"Service Unavailable"}}';
+
+test("quota exhaustion is recognized across provider body shapes", () => {
+	for (const text of [OPENAI_QUOTA, GOOGLE_QUOTA, ANTHROPIC_CREDITS]) {
+		assert.equal(classifyQuota({ errorMessage: text }).kind, "hard-quota", text.slice(0, 40));
+	}
+});
+
+test("a per-minute throttle is transient, a per-day budget is not", () => {
+	assert.equal(classifyQuota({ errorMessage: OPENAI_RATE_LIMIT }).kind, "transient");
+	assert.equal(classifyQuota({ errorMessage: ANTHROPIC_RATE_LIMIT }).kind, "transient");
+	assert.equal(classifyQuota({ errorMessage: GROQ_DAILY }).kind, "hard-quota");
+});
+
+test("failures that another model cannot fix are left alone", () => {
+	assert.equal(classifyQuota({ errorMessage: OVERFLOW }).kind, "other");
+	assert.equal(classifyQuota({ errorMessage: BAD_KEY }).kind, "other");
+	assert.equal(classifyQuota({ errorMessage: SERVER_ERROR }).kind, "other");
+	assert.equal(classifyQuota({ errorMessage: "" }).kind, "other");
+});
+
+test("an HTTP status alone is enough to classify", () => {
+	assert.equal(classifyQuota({ errorMessage: "no details", status: 402 }).kind, "hard-quota");
+	assert.equal(classifyQuota({ errorMessage: "no details", status: 429 }).kind, "transient");
+	assert.equal(classifyQuota({ errorMessage: "no details", status: 403 }).kind, "other");
+});
+
+test("an auth failure is never rotated on, even when it mentions quota", () => {
+	const text = '403: {"error":{"message":"Permission denied for quota project"}}';
+	assert.equal(classifyQuota({ errorMessage: text }).kind, "other");
+});
+
+test("a retry delay is taken from the header first, then the body", () => {
+	const fromHeader = classifyQuota({ errorMessage: OPENAI_RATE_LIMIT, retryAfterMs: 90_000 });
+	assert.equal(fromHeader.retryAfterMs, 90_000);
+	assert.equal(fromHeader.retryAfterSource, "header");
+
+	const fromBody = classifyQuota({ errorMessage: GOOGLE_QUOTA });
+	assert.equal(fromBody.retryAfterMs, 38_000);
+	assert.equal(fromBody.retryAfterSource, "body");
+
+	const compound = classifyQuota({ errorMessage: GROQ_DAILY });
+	assert.equal(compound.retryAfterMs, 41 * 60_000 + 30_000);
+});
+
+test("token and quota counts in the body are not mistaken for a delay", () => {
+	const text = '429: {"error":{"message":"Limit 100000, Used 100000, Requested 512","code":"rate_limit_exceeded"}}';
+	assert.equal(classifyQuota({ errorMessage: text }).retryAfterMs, undefined);
+});
+
+test("user patterns extend classification", () => {
+	const text = "vendor said: BudgetDepleted";
+	assert.equal(classifyQuota({ errorMessage: text }).kind, "other");
+	assert.equal(
+		classifyQuota({ errorMessage: text, extra: { hardQuota: ["BudgetDepleted"], transient: [] } }).kind,
+		"hard-quota",
+	);
+});
+
+test("an unusable user pattern does not break classification", () => {
+	const result = classifyQuota({ errorMessage: OPENAI_QUOTA, extra: { hardQuota: ["("], transient: [] } });
+	assert.equal(result.kind, "hard-quota");
+});
+
+test("annotations added by other extensions are stripped before classification", () => {
+	const annotated = `${OPENAI_QUOTA}\n\n[some-retry-hint] provider returned error; treating this as retryable.`;
+	const split = splitAnnotations(annotated);
+
+	assert.deepEqual(split.tags, ["some-retry-hint"]);
+	assert.equal(split.core, OPENAI_QUOTA);
+	assert.equal(classifyQuota({ errorMessage: annotated }).kind, "hard-quota");
+});
+
+test("piWillRetry mirrors pi's view of the whole message, annotations included", () => {
+	assert.equal(piWillRetry(OPENAI_QUOTA), false, "pi's non-retryable list wins over the 429");
+	assert.equal(piWillRetry(OPENAI_RATE_LIMIT), true);
+	assert.equal(piWillRetry(BAD_KEY), false);
+	assert.equal(
+		piWillRetry(`${BAD_KEY}\n\n[some-hint] provider returned error; treating this as retryable.`),
+		true,
+		"an annotation can make pi retry something it otherwise would not",
+	);
+});
+
+test("dedup keys collapse the variable parts of repeated failures", () => {
+	const first = normalizeForDedup('429: {"message":"try again in 12.5s","id":"3f2504e0-4f89-11d3-9a0c-0305e82c3301"}');
+	const second = normalizeForDedup('429: {"message":"try again in 41s","id":"7b1c9dd0-1111-22d3-9a0c-0305e82c3301"}');
+	assert.equal(first, second);
+});

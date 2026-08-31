@@ -1,0 +1,11 @@
+node_modules/
+*.tsbuildinfo
+coverage/
+
+# scratch from running the extension or its mock provider in this directory
+.tmp-state/
+.pi/
+.npm-cache/
+npm-debug.log*
+
+.DS_Store

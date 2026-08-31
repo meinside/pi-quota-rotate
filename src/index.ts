@@ -1,0 +1,623 @@
+/**
+ * pi-quota-rotate
+ *
+ * Switches to the next model in a user-defined chain when the current one runs
+ * out of quota, then continues the interrupted work instead of stopping.
+ *
+ * Design notes for anyone changing this file:
+ *
+ *   - Rotation happens in `agent_settled`, and nowhere else. That event fires
+ *     only once pi will not continue on its own, so the extension never has to
+ *     predict whether pi's auto-retry will kick in, how much retry budget is
+ *     left, or whether another extension rewrote the error message. Acting
+ *     earlier (in `agent_end`) would need all three.
+ *   - The error message is only ever read, never rewritten. Extensions that do
+ *     rewrite it can therefore coexist with this one in any load order.
+ *   - Only models the user listed are ever selected, and only quota or
+ *     rate-limit failures trigger a switch. Server errors, network failures,
+ *     auth problems and context overflow are left to pi.
+ */
+
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { EntryRenderer, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, type Component, Text } from "@earendil-works/pi-tui";
+import { chainFromModels, keyOf, pickNext, resolveChain, stateOf } from "./chain.ts";
+import { classifyQuota, normalizeForDedup, piWillRetry, splitAnnotations } from "./classify.ts";
+import { ASK_TIMEOUT_MS, DEFAULTS, FAILURE_MEMORY_MS, loadConfig, stateDir } from "./config.ts";
+import { earliestUnblockAt, isBlocked, nextCooldown, pruneCooldowns } from "./cooldown.ts";
+import { parseRetryAfterHeader } from "./duration.ts";
+import { isMutatingTool, resumeAction, resumeInstruction } from "./policy.ts";
+import { formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "./render.ts";
+import type { StatusHeader, StatusRow } from "./render.ts";
+import { MAX_SAMPLE_CHARS, StateStore } from "./state.ts";
+import type { Candidate, Classification, Config } from "./types.ts";
+
+type Theme = Parameters<EntryRenderer>[2];
+
+const STATUS_KEY = "quota-rotate";
+const WIDGET_KEY = "quota-rotate";
+const ENTRY_SWITCH = "quota-rotate/switch";
+const ENTRY_EXHAUSTED = "quota-rotate/exhausted";
+const ENTRY_REPORT = "quota-rotate/report";
+const MESSAGE_RESUME = "quota-rotate/resume";
+
+interface SwitchEntryData {
+	from: string;
+	to: string;
+	detail: string;
+	blockedUntil: number;
+	at: number;
+}
+
+interface ReportEntryData {
+	lines: string[];
+}
+
+interface PendingSwitch {
+	key: string;
+	classification: Classification;
+}
+
+export default function (pi: ExtensionAPI) {
+	let config: Config = DEFAULTS;
+	let store: StateStore | undefined;
+	let pending: PendingSwitch | undefined;
+	let lastResponse: { status: number; retryAfterMs?: number } | undefined;
+	let rotationsThisRun = 0;
+	/** Whether anything with side effects has run since the user's last prompt. */
+	let mutatingToolRan = false;
+	let paused = false;
+	let manualOverrideUntil = 0;
+	let expectedSelfSwitch: string | undefined;
+	/** A startup switch, recorded once the transcript is listening. */
+	let startupNotice: SwitchEntryData | undefined;
+	let chainSource: StatusHeader["chainSource"] = "none";
+	let waitTimer: NodeJS.Timeout | undefined;
+
+	// ------------------------------------------------------------ transcript records
+
+	pi.registerEntryRenderer<SwitchEntryData>(ENTRY_SWITCH, (entry, { expanded }, theme) => {
+		const data = entry.data;
+		if (!data) return undefined;
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		box.addChild(
+			new Text(`${theme.fg("accent", "[quota-rotate]")} ${formatSwitch(data.from, data.to, data.detail)}`, 0, 0),
+		);
+		if (expanded) {
+			box.addChild(new Text(theme.fg("dim", `${data.from} blocked until ${new Date(data.blockedUntil).toLocaleString()}`), 0, 0));
+		}
+		return box;
+	});
+
+	pi.registerEntryRenderer<ReportEntryData>(ENTRY_EXHAUSTED, (entry, _options, theme) => renderLines(entry.data?.lines, theme, "error"));
+	pi.registerEntryRenderer<ReportEntryData>(ENTRY_REPORT, (entry, _options, theme) => renderLines(entry.data?.lines, theme, "dim"));
+
+	function renderLines(lines: string[] | undefined, theme: Theme, accent: "error" | "dim"): Component | undefined {
+		if (!lines || lines.length === 0) return undefined;
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		for (const [index, line] of lines.entries()) {
+			box.addChild(new Text(index === 0 ? theme.fg(accent, line) : line, 0, 0));
+		}
+		return box;
+	}
+
+	// ------------------------------------------------------------ command
+
+	pi.registerCommand("quota", {
+		description: "Show the model rotation chain and cooldowns",
+		handler: async (args, ctx) => {
+			const argument = args.trim();
+			if (argument === "on" || argument === "off") {
+				paused = argument === "off";
+				ctx.ui.notify(`quota-rotate: automatic rotation ${paused ? "paused" : "resumed"}`, "info");
+				updateStatus(ctx);
+				return;
+			}
+			if (argument === "unmatched") {
+				pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines: formatUnmatched(store?.current().unmatched ?? {}) });
+				return;
+			}
+			if (argument.startsWith("reset")) {
+				const target = argument.slice("reset".length).trim();
+				if (!store) return;
+				if (target.length === 0) store.clearAllCooldowns();
+				else store.clearCooldown(target);
+				ctx.ui.notify(`quota-rotate: cleared cooldown for ${target.length === 0 ? "all models" : target}`, "info");
+				refreshExhaustedWidget(ctx);
+				updateStatus(ctx);
+				return;
+			}
+			pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines: statusLines(ctx) });
+		},
+	});
+
+	// ------------------------------------------------------------ lifecycle
+
+	pi.on("session_start", async (_event, ctx) => {
+		const agentDir = getAgentDir();
+		config = loadConfig({
+			agentDir,
+			cwd: ctx.cwd,
+			configDirName: CONFIG_DIR_NAME,
+			projectTrusted: ctx.isProjectTrusted(),
+		});
+
+		store = new StateStore(stateDir(agentDir));
+		const snapshot = store.load();
+		store.fold(pruneCooldowns(snapshot.cooldowns, Date.now(), FAILURE_MEMORY_MS));
+
+		if (!config.enabled) return;
+		if (resolveCandidates(ctx).length === 0 && ctx.hasUI) {
+			ctx.ui.notify(
+				'quota-rotate: no rotation chain. Set "chain" in quota-rotate.json or start pi with --models.',
+				"warning",
+			);
+		}
+		await preselect(ctx);
+		updateStatus(ctx);
+		refreshExhaustedWidget(ctx);
+	});
+
+	/**
+	 * Start on a model that can actually answer.
+	 *
+	 * Cooldowns outlive the session that recorded them, so without this the first
+	 * request of a new session is spent rediscovering that yesterday's model is
+	 * still exhausted. Only a model already known to be blocked is replaced, so
+	 * this never overrides a usable choice.
+	 */
+	async function preselect(ctx: ExtensionContext): Promise<void> {
+		if (!store || paused) return;
+		const now = Date.now();
+		const currentKey = ctx.model ? keyOf(ctx.model.provider, ctx.model.id) : undefined;
+		if (!currentKey || !isBlocked(store.current().cooldowns[currentKey], now)) return;
+
+		const target = pickNext({
+			chain: resolveCandidates(ctx),
+			currentKey,
+			cooldowns: store.current().cooldowns,
+			now,
+			hasAuth: (candidate) => hasAuth(ctx, candidate),
+		});
+		const model = target ? findModel(ctx, target) : undefined;
+		if (!target || !model) return;
+
+		expectedSelfSwitch = target.key;
+		const thinkingLevel = pi.getThinkingLevel();
+		if (!(await pi.setModel(model))) {
+			expectedSelfSwitch = undefined;
+			return;
+		}
+		pi.setThinkingLevel(thinkingLevel);
+		// Held until before_agent_start: an entry appended during session_start lands
+		// before the transcript is listening, and would be lost.
+		startupNotice = {
+			from: currentKey,
+			to: target.key,
+			detail: "still cooling down from an earlier session",
+			blockedUntil: store.current().cooldowns[currentKey]?.blockedUntil ?? now,
+			at: now,
+		};
+		if (ctx.hasUI) {
+			ctx.ui.notify(`quota-rotate: ${currentKey} is still cooling down → starting on ${target.key}`, "warning");
+		}
+	}
+
+	/** A new user prompt starts a fresh rotation budget and a clean side-effect slate. */
+	pi.on("before_agent_start", (_event, ctx) => {
+		rotationsThisRun = 0;
+		mutatingToolRan = false;
+		pending = undefined;
+		if (startupNotice) {
+			pi.appendEntry<SwitchEntryData>(ENTRY_SWITCH, startupNotice);
+			startupNotice = undefined;
+		}
+		clearWaitTimer();
+		clearWidget(ctx);
+	});
+
+	pi.on("tool_execution_end", (event) => {
+		if (isMutatingTool(event.toolName)) mutatingToolRan = true;
+	});
+
+	/** HTTP status and `Retry-After` are the most reliable signals, when the provider exposes them. */
+	pi.on("after_provider_response", (event) => {
+		lastResponse = {
+			status: event.status,
+			retryAfterMs: parseRetryAfterHeader(event.headers["retry-after"], Date.now()),
+		};
+	});
+
+	/**
+	 * Classify, but do not act. Acting here would race pi's own retry handling;
+	 * `agent_settled` is the point where pi is known to be finished.
+	 */
+	pi.on("message_end", (event, ctx) => {
+		const message = event.message;
+		if (message.role !== "assistant") return;
+
+		if (message.stopReason !== "error") {
+			pending = undefined;
+			if (store && message.provider && message.model) {
+				const key = keyOf(message.provider, message.model);
+				if (store.current().cooldowns[key]) store.clearCooldown(key);
+			}
+			updateStatus(ctx);
+			return;
+		}
+
+		const fullText = typeof message.errorMessage === "string" ? message.errorMessage : "";
+		if (fullText.length === 0) return;
+
+		const status = lastResponse?.status;
+		const classification = classifyQuota({
+			errorMessage: fullText,
+			status,
+			retryAfterMs: lastResponse?.retryAfterMs,
+			extra: config.classify,
+		});
+
+		if (classification.kind === "other") {
+			recordUnmatched(fullText, message.provider, status, classification);
+			pending = undefined;
+			return;
+		}
+
+		pending = {
+			key: keyOf(message.provider ?? "unknown", message.model ?? "unknown"),
+			classification,
+		};
+		if (ctx.hasUI && piWillRetry(fullText)) {
+			// Another extension may have marked this retryable. Naming the annotation
+			// explains why the switch is not happening immediately.
+			const [tag] = splitAnnotations(fullText).tags;
+			ctx.ui.setStatus(STATUS_KEY, `quota-rotate: waiting for pi's retry${tag ? ` [${tag}]` : ""}`);
+		}
+	});
+
+	/** pi is done with this run: rotate now if a quota failure is still pending. */
+	pi.on("agent_settled", async (_event, ctx) => {
+		const failure = pending;
+		pending = undefined;
+		if (!failure || !config.enabled || paused || !store) return;
+		if (manualOverrideUntil > Date.now()) {
+			updateStatus(ctx);
+			return;
+		}
+		if (rotationsThisRun >= config.maxRotationsPerRun) {
+			if (ctx.hasUI) {
+				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
+			}
+			return;
+		}
+		await rotate(ctx, failure);
+	});
+
+	/** A model change the extension did not make is treated as the user's choice. */
+	pi.on("model_select", (event, ctx) => {
+		const key = keyOf(event.model.provider, event.model.id);
+		if (expectedSelfSwitch === key) {
+			expectedSelfSwitch = undefined;
+		} else if (event.source !== "restore") {
+			manualOverrideUntil = Date.now() + config.manualOverrideGraceMs;
+		}
+		updateStatus(ctx);
+	});
+
+	/**
+	 * Failed assistant turns carry no content the next model can use, and a
+	 * different provider may reject a partial one outright. pi drops them itself
+	 * when it retries; the same has to happen when the rotation continues.
+	 */
+	pi.on("context", (event) => {
+		const messages = event.messages.filter(
+			(message) => !(message.role === "assistant" && message.stopReason === "error"),
+		);
+		return messages.length === event.messages.length ? undefined : { messages };
+	});
+
+	pi.on("session_shutdown", () => {
+		clearWaitTimer();
+	});
+
+	// ------------------------------------------------------------ rotation
+
+	async function rotate(ctx: ExtensionContext, failure: PendingSwitch): Promise<void> {
+		if (!store) return;
+		const now = Date.now();
+		const entry = nextCooldown(failure.classification, store.current().cooldowns[failure.key], config, now);
+		store.setCooldown(failure.key, entry);
+		await switchAway(ctx, failure.key, failure.classification.detail);
+	}
+
+	/**
+	 * Move off `fromKey` to the best usable candidate. Called after a failure and
+	 * again when a cooldown expires while waiting, so both paths behave alike.
+	 */
+	async function switchAway(ctx: ExtensionContext, fromKey: string, detail: string): Promise<void> {
+		if (!store) return;
+		const now = Date.now();
+		const candidates = resolveCandidates(ctx);
+		const target = pickNext({
+			chain: candidates,
+			currentKey: fromKey,
+			cooldowns: store.current().cooldowns,
+			now,
+			hasAuth: (candidate) => hasAuth(ctx, candidate),
+		});
+		const model = target ? findModel(ctx, target) : undefined;
+
+		if (!target || !model) {
+			announceExhausted(ctx, candidates, fromKey, detail);
+			return;
+		}
+
+		expectedSelfSwitch = target.key;
+		// pi recomputes the thinking level from the new model's own setting, which can
+		// silently drop what the session was running at. Put it back afterwards; pi
+		// clamps it to whatever the new model supports.
+		const thinkingLevel = pi.getThinkingLevel();
+		if (!(await pi.setModel(model))) {
+			expectedSelfSwitch = undefined;
+			// Credentials disappeared since the catalogue snapshot. Set the model aside
+			// for the session rather than reconsidering it on every failure.
+			store.setCooldown(target.key, {
+				blockedUntil: now + FAILURE_MEMORY_MS,
+				reason: "other",
+				source: "default",
+				detail: "no credentials",
+				failureCount: 1,
+				lastFailureAt: now,
+			});
+			await switchAway(ctx, fromKey, detail);
+			return;
+		}
+
+		rotationsThisRun++;
+		pi.setThinkingLevel(thinkingLevel);
+		pi.appendEntry<SwitchEntryData>(ENTRY_SWITCH, {
+			from: fromKey,
+			to: target.key,
+			detail,
+			blockedUntil: store.current().cooldowns[fromKey]?.blockedUntil ?? now,
+			at: now,
+		});
+		if (ctx.hasUI) ctx.ui.notify(`quota-rotate: ${fromKey} ${detail} → switching to ${target.key}`, "warning");
+		clearWidget(ctx);
+		updateStatus(ctx);
+		await maybeResume(ctx, fromKey, target.key, detail);
+	}
+
+	/**
+	 * Continue the interrupted work, or leave it for the user, according to the
+	 * resume policy. Only side effects that already happened can make this
+	 * question interesting, so a run that has merely been reading always resumes.
+	 */
+	async function maybeResume(ctx: ExtensionContext, fromKey: string, toKey: string, detail: string): Promise<void> {
+		const action = resumeAction(config.resume, mutatingToolRan);
+
+		if (action === "resume") {
+			resume(fromKey, toKey);
+			return;
+		}
+
+		if (action === "ask") {
+			// Asking is only meaningful with someone there to answer. A dismissed or
+			// expired dialog counts as "nobody is watching", which is exactly when
+			// carrying on unattended is the useful behaviour.
+			if (!ctx.hasUI) {
+				resume(fromKey, toKey);
+				return;
+			}
+			const stop = "Stop here";
+			const choice = await ctx.ui.select(
+				`Switched to ${toKey}. Continuing in ${Math.round(ASK_TIMEOUT_MS / 1000)}s`,
+				["Continue now", stop],
+				{ timeout: ASK_TIMEOUT_MS },
+			);
+			if (choice !== stop) {
+				resume(fromKey, toKey);
+				return;
+			}
+		}
+
+		const lines = formatHeld(fromKey, toKey, detail);
+		pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines });
+		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, lines);
+	}
+
+	/**
+	 * Ask the new model to pick the work up. Deferred by a tick so pi finishes
+	 * settling the previous run before a new one starts.
+	 */
+	/**
+	 * Ask the new model to pick the work up.
+	 *
+	 * Called straight from the settled handler: pi queues the message and starts the
+	 * next run on its own, so no deferral is needed. Deferring would be actively
+	 * wrong, because the session can be torn down before a timer fires.
+	 */
+	function resume(fromKey: string, toKey: string): void {
+		try {
+			pi.sendMessage(
+				{
+					customType: MESSAGE_RESUME,
+					content: resumeInstruction(fromKey, toKey),
+					display: true,
+				},
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+		} catch {
+			// The session was replaced, reloaded or shut down. The model switch itself
+			// still stands and is recorded; only the automatic continuation is lost.
+		}
+	}
+
+	function announceExhausted(
+		ctx: ExtensionContext,
+		candidates: Candidate[],
+		currentKey: string,
+		detail: string,
+	): void {
+		const now = Date.now();
+		const rows = statusRows(ctx, candidates, currentKey, now);
+		const lines = formatExhausted(rows, now, config.waitAndResume);
+
+		pi.appendEntry<ReportEntryData>(ENTRY_EXHAUSTED, { lines });
+		if (ctx.hasUI) {
+			ctx.ui.notify("quota-rotate: every candidate model is out of quota", "error");
+			ctx.ui.setWidget(WIDGET_KEY, lines);
+		}
+		updateStatus(ctx);
+
+		if (!config.waitAndResume || !store) return;
+		const cooldowns = store.current().cooldowns;
+		const blocked = candidates
+			.map((candidate) => cooldowns[candidate.key])
+			.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+		const earliest = earliestUnblockAt(blocked);
+		if (earliest === undefined) return;
+
+		clearWaitTimer();
+		const timer = setTimeout(
+			() => {
+				waitTimer = undefined;
+				try {
+					clearWidget(ctx);
+					// Switching rather than retrying: the current model is the one that just
+					// failed, so resuming on it would spend a request to learn that again.
+					void switchAway(ctx, currentKey, detail).catch(() => {});
+				} catch {
+					// The session may be gone by the time this fires.
+				}
+			},
+			Math.max(earliest - now, 1000) + 1000,
+		);
+		// A pending wait must never be the reason pi stays alive.
+		timer.unref();
+		waitTimer = timer;
+	}
+
+	// ------------------------------------------------------------ helpers
+
+	function resolveCandidates(ctx: ExtensionContext): Candidate[] {
+		if (config.chain.length > 0) {
+			chainSource = "config";
+			return resolveChain(config.chain, ctx.modelRegistry.getAll());
+		}
+		if (ctx.scopedModels.length > 0) {
+			chainSource = "scoped-models";
+			return chainFromModels(ctx.scopedModels.map((scoped) => scoped.model));
+		}
+		chainSource = "none";
+		return [];
+	}
+
+	function findModel(ctx: ExtensionContext, candidate: Candidate): Model<Api> | undefined {
+		return ctx.modelRegistry.find(candidate.provider, candidate.modelId);
+	}
+
+	function hasAuth(ctx: ExtensionContext, candidate: Candidate): boolean {
+		const model = findModel(ctx, candidate);
+		return model !== undefined && ctx.modelRegistry.hasConfiguredAuth(model);
+	}
+
+	function statusRows(ctx: ExtensionContext, candidates: Candidate[], currentKey: string | undefined, now: number): StatusRow[] {
+		const cooldowns = store?.current().cooldowns ?? {};
+		return candidates.map((candidate) => ({
+			candidate,
+			state: stateOf(candidate, { currentKey, cooldowns, now, hasAuth: (entry) => hasAuth(ctx, entry) }),
+		}));
+	}
+
+	function statusLines(ctx: ExtensionContext): string[] {
+		const now = Date.now();
+		const candidates = resolveCandidates(ctx);
+		const currentKey = ctx.model ? keyOf(ctx.model.provider, ctx.model.id) : undefined;
+		const header: StatusHeader = {
+			enabled: config.enabled,
+			paused,
+			rotationsThisRun,
+			maxRotationsPerRun: config.maxRotationsPerRun,
+			manualOverrideUntil,
+			chainSource,
+		};
+		const unmatched = Object.keys(store?.current().unmatched ?? {}).length;
+		return formatStatus(header, statusRows(ctx, candidates, currentKey, now), now, unmatched);
+	}
+
+	/** Footer text: chain position, plus how many candidates are cooling down. */
+	function updateStatus(ctx: ExtensionContext): void {
+		if (!ctx.hasUI) return;
+		if (!config.enabled) {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			return;
+		}
+		const now = Date.now();
+		const candidates = resolveCandidates(ctx);
+		if (candidates.length === 0) {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+			return;
+		}
+		const cooldowns = store?.current().cooldowns ?? {};
+		const currentKey = ctx.model ? keyOf(ctx.model.provider, ctx.model.id) : undefined;
+		const position = candidates.findIndex((candidate) => candidate.key === currentKey);
+		const cooling = candidates.filter((candidate) => isBlocked(cooldowns[candidate.key], now)).length;
+
+		const parts = [`${position >= 0 ? position + 1 : "-"}/${candidates.length}`];
+		if (cooling > 0) parts.push(`${cooling} cooling`);
+		if (paused) parts.push("paused");
+		ctx.ui.setStatus(STATUS_KEY, `quota ${parts.join(" ")}`);
+	}
+
+	function refreshExhaustedWidget(ctx: ExtensionContext): void {
+		if (!ctx.hasUI || !store) return;
+		const now = Date.now();
+		const candidates = resolveCandidates(ctx);
+		if (candidates.length === 0) return;
+		const cooldowns = store.current().cooldowns;
+		const allBlocked = candidates.every((candidate) => isBlocked(cooldowns[candidate.key], now));
+		if (!allBlocked) {
+			clearWidget(ctx);
+			return;
+		}
+		const currentKey = ctx.model ? keyOf(ctx.model.provider, ctx.model.id) : undefined;
+		ctx.ui.setWidget(WIDGET_KEY, formatExhausted(statusRows(ctx, candidates, currentKey, now), now, config.waitAndResume));
+	}
+
+	function clearWidget(ctx: ExtensionContext): void {
+		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+	}
+
+	function clearWaitTimer(): void {
+		if (waitTimer) clearTimeout(waitTimer);
+		waitTimer = undefined;
+	}
+
+	function recordUnmatched(
+		fullText: string,
+		provider: string | undefined,
+		status: number | undefined,
+		classification: Classification,
+	): void {
+		if (!config.recordUnmatched || !store) return;
+		// Only genuinely unrecognized text is worth collecting; the known
+		// "leave it alone" cases would drown it out.
+		if (classification.detail !== "unrecognized") return;
+		const normalized = normalizeForDedup(fullText);
+		store.recordUnmatched(hash(normalized), provider ?? "unknown", status, normalized.slice(0, MAX_SAMPLE_CHARS));
+	}
+}
+
+/** Small non-cryptographic digest; only needs to be stable and short. */
+function hash(text: string): string {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x01000193;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+		h2 = Math.imul(h2 + code, 0x85ebca6b) >>> 0;
+	}
+	return (h1.toString(16) + h2.toString(16)).padStart(12, "0").slice(0, 12);
+}

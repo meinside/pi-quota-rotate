@@ -1,0 +1,44 @@
+{
+	"name": "pi-quota-rotate",
+	"version": "0.0.1",
+	"description": "Pi extension that rotates to the next model in a chain when the current one runs out of quota",
+	"keywords": [
+		"pi",
+		"pi-package",
+		"pi-extension",
+		"quota",
+		"rate-limit"
+	],
+	"license": "MIT",
+	"author": "meinside",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/meinside/pi-quota-rotate.git"
+	},
+	"type": "module",
+	"pi": {
+		"extensions": [
+			"src/index.ts"
+		]
+	},
+	"scripts": {
+		"check": "npm run typecheck && npm test",
+		"typecheck": "tsc --noEmit",
+		"test": "node --test test/*.test.ts"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "^0.84.4",
+		"@earendil-works/pi-coding-agent": "^0.84.4",
+		"@earendil-works/pi-tui": "^0.84.4",
+		"@types/node": "^24.0.0",
+		"typescript": "^5.7.0"
+	},
+	"engines": {
+		"node": ">=22.6.0"
+	}
+}
