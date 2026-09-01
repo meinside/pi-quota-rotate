@@ -30,6 +30,7 @@ export const DEFAULTS: Config = {
 	maxRotationsPerRun: 4,
 	resume: "always",
 	defaultCooldownMs: { transient: MINUTE, hardQuota: 6 * HOUR },
+	periodicFloorMs: 30 * MINUTE,
 	manualOverrideGraceMs: 15 * MINUTE,
 	classify: { hardQuota: [], transient: [] },
 	recordUnmatched: true,
@@ -92,6 +93,7 @@ export function mergeConfig(...layers: Partial<Config>[]): Config {
 		if (isPositive(layer.maxRotationsPerRun)) merged.maxRotationsPerRun = layer.maxRotationsPerRun;
 		if (typeof layer.resume === "string" && RESUME_POLICIES.includes(layer.resume)) merged.resume = layer.resume;
 		if (isPositive(layer.manualOverrideGraceMs)) merged.manualOverrideGraceMs = layer.manualOverrideGraceMs;
+		if (isPositive(layer.periodicFloorMs)) merged.periodicFloorMs = layer.periodicFloorMs;
 		if (typeof layer.recordUnmatched === "boolean") merged.recordUnmatched = layer.recordUnmatched;
 		if (layer.defaultCooldownMs) {
 			if (isPositive(layer.defaultCooldownMs.transient)) {

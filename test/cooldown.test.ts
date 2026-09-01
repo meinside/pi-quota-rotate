@@ -37,6 +37,70 @@ test("a provider-supplied delay is used verbatim, with a second of slack", () =>
 	assert.equal(entry.failureCount, 1);
 });
 
+test("a daily limit reported with a seconds-long delay is held for the floor instead", () => {
+	// Google's free tier answers a per-day quota with `retryDelay: 46s`. Taking that
+	// literally puts an exhausted model back at the top of the chain a minute later.
+	const classification: Classification = {
+		kind: "hard-quota",
+		detail: "quota or credit exhausted",
+		retryAfterMs: 46_000,
+		retryAfterSource: "body",
+		periodic: true,
+	};
+	const entry = nextCooldown(classification, undefined, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil, NOW + DEFAULTS.periodicFloorMs);
+	assert.equal(entry.source, "default", "the floor is our guess, not the provider's number");
+});
+
+test("a short throttle keeps the provider's delay even when it also mentions a quota", () => {
+	const classification: Classification = {
+		kind: "hard-quota",
+		detail: "quota or credit exhausted",
+		retryAfterMs: 20_000,
+		retryAfterSource: "body",
+	};
+	const entry = nextCooldown(classification, undefined, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil, NOW + 21_000, "without evidence of a long window the provider is trusted");
+	assert.equal(entry.source, "body");
+});
+
+test("a delay longer than the floor is still honoured", () => {
+	const classification: Classification = {
+		kind: "hard-quota",
+		detail: "daily or monthly limit reached",
+		retryAfterMs: 4 * 3_600_000,
+		retryAfterSource: "header",
+		periodic: true,
+	};
+	const entry = nextCooldown(classification, undefined, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil, NOW + 4 * 3_600_000 + 1000);
+	assert.equal(entry.source, "header");
+});
+
+test("a daily limit that keeps failing escalates past the floor", () => {
+	const classification: Classification = {
+		kind: "hard-quota",
+		detail: "daily or monthly limit reached",
+		retryAfterMs: 46_000,
+		retryAfterSource: "body",
+		periodic: true,
+	};
+	const previous: CooldownEntry = {
+		blockedUntil: NOW - 1,
+		reason: "hard-quota",
+		source: "default",
+		detail: "daily or monthly limit reached",
+		failureCount: 1,
+		lastFailureAt: NOW - DEFAULTS.periodicFloorMs,
+	};
+	const entry = nextCooldown(classification, previous, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil, NOW + 5 * DEFAULTS.periodicFloorMs, "the guess converges instead of repeating");
+});
+
 test("repeated failures without a stated delay escalate the guess", () => {
 	const classification: Classification = { kind: "transient", detail: "rate limited" };
 	let entry = nextCooldown(classification, undefined, DEFAULTS, NOW);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "../src/render.ts";
+import { formatBudgetSpent, formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "../src/render.ts";
 import type { StatusHeader, StatusRow } from "../src/render.ts";
 import type { CooldownEntry } from "../src/types.ts";
 
@@ -79,6 +79,29 @@ test("the exhausted panel lists only blocked models and how to recover", () => {
 	assert.match(body, /google\/gemini-2\.5-flash/);
 	assert.doesNotMatch(body, /cerebras/);
 	assert.match(body, /Ctrl\+P/);
+});
+
+test("a model that failed earlier in the run is listed too, not silently dropped", () => {
+	// Its cooldown may have expired meanwhile, but it is still not a candidate, and
+	// omitting it would show a shorter chain than the user configured.
+	const rows: StatusRow[] = [
+		...ROWS.slice(0, 2),
+		{
+			candidate: { key: "cerebras/qwen-3-coder", provider: "cerebras", modelId: "qwen-3-coder" },
+			state: { status: "tried", entry: cooldown({ blockedUntil: NOW - 1, detail: "quota or credit exhausted" }) },
+		},
+	];
+	const body = formatExhausted(rows, NOW, false).join("\n");
+
+	assert.match(body, /cerebras\/qwen-3-coder\s+↺ tried this run \(quota or credit exhausted\)/);
+});
+
+test("spending the rotation budget is recorded, not just flashed as a notification", () => {
+	const lines = formatBudgetSpent(4, 4, "google/gemini-2.5-flash");
+
+	assert.match(lines[0] ?? "", /rotation limit reached \(4\/4\)/);
+	assert.match(lines[0] ?? "", /stopped on google\/gemini-2\.5-flash/);
+	assert.match(lines.join("\n"), /maxRotationsPerRun/, "the way out is named");
 });
 
 test("the exhausted panel says so when it will resume by itself", () => {

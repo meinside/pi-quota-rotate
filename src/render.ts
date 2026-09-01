@@ -74,6 +74,8 @@ function describeState(state: CandidateState, now: number): string {
 			return "○ ready";
 		case "no-auth":
 			return "— no credentials";
+		case "tried":
+			return `↺ tried this run${state.entry ? ` (${state.entry.detail})` : ""}`;
 		case "blocked":
 			return formatBlocked(state.entry, now);
 	}
@@ -103,15 +105,20 @@ export function formatHeld(from: string, to: string, detail: string): string[] {
 	];
 }
 
-/** The panel shown while every candidate is unusable. */
+/**
+ * The panel shown when no candidate can be used any more.
+ *
+ * A model that failed earlier in this run is listed too, even if its cooldown has
+ * since expired: leaving it out would show a shorter chain than the user
+ * configured and make the report look like it stopped early.
+ */
 export function formatExhausted(rows: StatusRow[], now: number, waitAndResume: boolean): string[] {
 	const lines = ["⛔ every candidate model is out of quota - the turn stopped here"];
-	const blocked = rows.filter((row) => row.state.status === "blocked");
-	const width = blocked.length > 0 ? Math.max(...blocked.map((row) => row.candidate.key.length)) : 0;
+	const listed = rows.filter((row) => row.state.status === "blocked" || row.state.status === "tried");
+	const width = listed.length > 0 ? Math.max(...listed.map((row) => row.candidate.key.length)) : 0;
 
-	for (const row of blocked) {
-		if (row.state.status !== "blocked") continue;
-		lines.push(`   ${row.candidate.key.padEnd(width)}  ${formatBlocked(row.state.entry, now)}`);
+	for (const row of listed) {
+		lines.push(`   ${row.candidate.key.padEnd(width)}  ${describeState(row.state, now)}`);
 	}
 
 	lines.push(
@@ -120,6 +127,19 @@ export function formatExhausted(rows: StatusRow[], now: number, waitAndResume: b
 			: "   /quota for details · Ctrl+P to switch by hand · say anything to retry",
 	);
 	return lines;
+}
+
+/**
+ * Shown when the run has spent the switches the user allowed it.
+ *
+ * A notification alone disappears; the transcript is where "why did it stop
+ * there" is answered later.
+ */
+export function formatBudgetSpent(rotations: number, max: number, currentKey: string): string[] {
+	return [
+		`⏸ rotation limit reached (${rotations}/${max}) — stopped on ${currentKey}`,
+		"   raise maxRotationsPerRun in quota-rotate.json, or say anything to carry on from here.",
+	];
 }
 
 /** `/quota unmatched`: error shapes no pattern recognized, most frequent first. */

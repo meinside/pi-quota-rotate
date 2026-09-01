@@ -30,8 +30,21 @@ import { parseRetryAfterHeader } from "./duration.ts";
 import { judgeManualOverride, noteManualSelection, overrideHoldsUntil, spendException } from "./override.ts";
 import type { ManualOverride } from "./override.ts";
 import { isMutatingTool, resumeAction, resumeInstruction } from "./policy.ts";
-import { formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "./render.ts";
+import { formatBudgetSpent, formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "./render.ts";
 import type { StatusHeader, StatusRow } from "./render.ts";
+import {
+	abortContinuation,
+	canRotate,
+	clearTried,
+	emptyRun,
+	noteContinuation,
+	noteFailure,
+	noteMutatingTool,
+	noteRotation,
+	startFreshRun,
+	startRun,
+} from "./run.ts";
+import type { RunState } from "./run.ts";
 import { MAX_SAMPLE_CHARS, StateStore } from "./state.ts";
 import type { Candidate, Classification, Config } from "./types.ts";
 
@@ -66,9 +79,12 @@ export default function (pi: ExtensionAPI) {
 	let store: StateStore | undefined;
 	let pending: PendingSwitch | undefined;
 	let lastResponse: { status: number; retryAfterMs?: number } | undefined;
-	let rotationsThisRun = 0;
-	/** Whether anything with side effects has run since the user's last prompt. */
-	let mutatingToolRan = false;
+	/**
+	 * Everything measured against the user's request rather than a single turn.
+	 * Kept in one place (`src/run.ts`) because our own continuation starts a new
+	 * turn, and resetting any of it there is a bug in three different ways.
+	 */
+	let run: RunState = emptyRun();
 	let paused = false;
 	let manualOverride: ManualOverride | undefined;
 	let expectedSelfSwitch: string | undefined;
@@ -206,10 +222,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** A new user prompt starts a fresh rotation budget and a clean side-effect slate. */
+	/** A turn is starting. Only a turn we did not ask for begins a new run. */
 	pi.on("before_agent_start", (_event, ctx) => {
-		rotationsThisRun = 0;
-		mutatingToolRan = false;
+		run = startRun(run);
 		pending = undefined;
 		if (startupNotice) {
 			pi.appendEntry<SwitchEntryData>(ENTRY_SWITCH, startupNotice);
@@ -220,7 +235,21 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_execution_end", (event) => {
-		if (isMutatingTool(event.toolName)) mutatingToolRan = true;
+		if (isMutatingTool(event.toolName)) run = noteMutatingTool(run);
+	});
+
+	/**
+	 * Anything the user types is a new task, whatever happened before it.
+	 *
+	 * `startRun()` cannot tell our own continuation from a fresh prompt on its own,
+	 * and a continuation that never started its turn (an aborted or replaced run)
+	 * would leave that flag set. This is the second half of the pair: real input
+	 * always resets, so a stale flag can survive at most until the user says
+	 * something.
+	 */
+	pi.on("input", (event) => {
+		if (event.source === "extension") return;
+		run = startFreshRun();
 	});
 
 	/** HTTP status and `Retry-After` are the most reliable signals, when the provider exposes them. */
@@ -291,6 +320,7 @@ export default function (pi: ExtensionAPI) {
 		// ready, other pi processes waste a request on it, and the escalating backoff
 		// never sees the failure.
 		recordFailure(failure.key, failure.classification);
+		run = noteFailure(run, failure.key);
 
 		if (paused) {
 			updateStatus(ctx);
@@ -304,6 +334,14 @@ export default function (pi: ExtensionAPI) {
 			now: Date.now(),
 		});
 		if (verdict === "hold") {
+			// Silence here reads as "the extension is broken": the turn is dead and nothing
+			// says why rotation declined to act.
+			if (ctx.hasUI) {
+				ctx.ui.notify(
+					`quota-rotate: holding your manual choice of ${failure.key} — /quota to see the chain, Ctrl+P to switch`,
+					"warning",
+				);
+			}
 			updateStatus(ctx);
 			return;
 		}
@@ -311,7 +349,9 @@ export default function (pi: ExtensionAPI) {
 		// merely postponed: the models it was shielding are free to rotate from here.
 		if (verdict === "yield" && manualOverride) manualOverride = spendException(manualOverride);
 
-		if (rotationsThisRun >= config.maxRotationsPerRun) {
+		if (!canRotate(run, config.maxRotationsPerRun)) {
+			const lines = formatBudgetSpent(run.rotations, config.maxRotationsPerRun, failure.key);
+			pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines });
 			if (ctx.hasUI) {
 				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
 			}
@@ -361,7 +401,7 @@ export default function (pi: ExtensionAPI) {
 	 * Move off `fromKey` to the best usable candidate. Called after a failure and
 	 * again when a cooldown expires while waiting, so both paths behave alike.
 	 */
-	async function switchAway(ctx: ExtensionContext, fromKey: string, detail: string): Promise<void> {
+	async function switchAway(ctx: ExtensionContext, fromKey: string, detail: string, retryTried = false): Promise<void> {
 		if (!store) return;
 		const now = Date.now();
 		const candidates = resolveCandidates(ctx);
@@ -371,6 +411,7 @@ export default function (pi: ExtensionAPI) {
 			cooldowns: store.current().cooldowns,
 			now,
 			hasAuth: (candidate) => hasAuth(ctx, candidate),
+			triedThisRun: retryTried ? undefined : run.tried,
 		});
 		const model = target ? findModel(ctx, target) : undefined;
 
@@ -396,11 +437,11 @@ export default function (pi: ExtensionAPI) {
 				failureCount: 1,
 				lastFailureAt: now,
 			});
-			await switchAway(ctx, fromKey, detail);
+			await switchAway(ctx, fromKey, detail, retryTried);
 			return;
 		}
 
-		rotationsThisRun++;
+		run = noteRotation(run);
 		pi.setThinkingLevel(thinkingLevel);
 		pi.appendEntry<SwitchEntryData>(ENTRY_SWITCH, {
 			from: fromKey,
@@ -421,7 +462,7 @@ export default function (pi: ExtensionAPI) {
 	 * question interesting, so a run that has merely been reading always resumes.
 	 */
 	async function maybeResume(ctx: ExtensionContext, fromKey: string, toKey: string, detail: string): Promise<void> {
-		const action = resumeAction(config.resume, mutatingToolRan);
+		const action = resumeAction(config.resume, run.mutatingToolRan);
 
 		if (action === "resume") {
 			resume(fromKey, toKey);
@@ -466,6 +507,7 @@ export default function (pi: ExtensionAPI) {
 	 */
 	function resume(fromKey: string, toKey: string): void {
 		try {
+			run = noteContinuation(run);
 			pi.sendMessage(
 				{
 					customType: MESSAGE_RESUME,
@@ -475,6 +517,7 @@ export default function (pi: ExtensionAPI) {
 				{ deliverAs: "followUp", triggerTurn: true },
 			);
 		} catch {
+			run = abortContinuation(run);
 			// The session was replaced, reloaded or shut down. The model switch itself
 			// still stands and is recorded; only the automatic continuation is lost.
 		}
@@ -511,9 +554,13 @@ export default function (pi: ExtensionAPI) {
 				waitTimer = undefined;
 				try {
 					clearWidget(ctx);
+					// Waiting out the window is what makes a second attempt worth making, so the
+					// per-run exclusion is dropped here. Keeping it would skip the very model the
+					// wait was for and re-arm this timer immediately.
+					run = clearTried(run);
 					// Switching rather than retrying: the current model is the one that just
 					// failed, so resuming on it would spend a request to learn that again.
-					void switchAway(ctx, currentKey, detail).catch(() => {});
+					void switchAway(ctx, currentKey, detail, true).catch(() => {});
 				} catch {
 					// The session may be gone by the time this fires.
 				}
@@ -553,7 +600,13 @@ export default function (pi: ExtensionAPI) {
 		const cooldowns = store?.current().cooldowns ?? {};
 		return candidates.map((candidate) => ({
 			candidate,
-			state: stateOf(candidate, { currentKey, cooldowns, now, hasAuth: (entry) => hasAuth(ctx, entry) }),
+			state: stateOf(candidate, {
+				currentKey,
+				cooldowns,
+				now,
+				hasAuth: (entry) => hasAuth(ctx, entry),
+				triedThisRun: run.tried,
+			}),
 		}));
 	}
 
@@ -564,7 +617,7 @@ export default function (pi: ExtensionAPI) {
 		const header: StatusHeader = {
 			enabled: config.enabled,
 			paused,
-			rotationsThisRun,
+			rotationsThisRun: run.rotations,
 			maxRotationsPerRun: config.maxRotationsPerRun,
 			manualOverrideUntil: overrideHoldsUntil(manualOverride, currentKey, now),
 			chainSource,

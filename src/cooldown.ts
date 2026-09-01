@@ -20,6 +20,14 @@ const ESCALATION = [1, 5, 30, 360] as const;
  * delay in the body) and from the configured default otherwise. Consecutive
  * failures multiply the default, so an underestimated daily limit converges to
  * a long cooldown on its own instead of being retried every minute forever.
+ *
+ * One case overrides the provider: a limit the error itself describes as daily
+ * or monthly, together with a wait of seconds. Google's free tier does exactly
+ * this — `quotaId: ...PerDayPerProjectPerModel` with `retryDelay: 46s` — and
+ * taking the 46s at face value puts an exhausted model back at the top of the
+ * chain a minute later, so rotation ping-pongs between the first two entries
+ * instead of moving down the list. The provider's number is still a floor for
+ * when we may retry; it is not accepted as a ceiling.
  */
 export function nextCooldown(
 	classification: Classification,
@@ -37,6 +45,14 @@ export function nextCooldown(
 		source = classification.retryAfterSource ?? "body";
 		// A second of slack, so the next attempt lands after the window rather than on it.
 		ms = classification.retryAfterMs + 1000;
+		if (classification.periodic) {
+			const floor = config.periodicFloorMs * escalationFactor(failureCount);
+			// Reported as a guess, because past this point it is ours and not the provider's.
+			if (floor > ms) {
+				ms = floor;
+				source = "default";
+			}
+		}
 	} else {
 		const base = kind === "hard-quota" ? config.defaultCooldownMs.hardQuota : config.defaultCooldownMs.transient;
 		ms = base * escalationFactor(failureCount);

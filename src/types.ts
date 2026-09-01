@@ -64,6 +64,12 @@ export interface Config {
 	/** Whether a switch also continues the interrupted work. */
 	resume: ResumePolicy;
 	defaultCooldownMs: { transient: number; hardQuota: number };
+	/**
+	 * Shortest cooldown accepted for a failure the provider itself describes as a
+	 * daily or monthly limit. Such providers sometimes still ask to be retried in
+	 * seconds; this is how long the model is set aside anyway.
+	 */
+	periodicFloorMs: number;
 	/** How long a manual model change suppresses automatic rotation. */
 	manualOverrideGraceMs: number;
 	/** Extra classification patterns, matched case-insensitively against the error text. */
@@ -84,4 +90,6 @@ export type CandidateState =
 	| { status: "current" }
 	| { status: "ready" }
 	| { status: "blocked"; entry: CooldownEntry }
+	/** Failed during this run already; skipped even though its cooldown has expired. */
+	| { status: "tried"; entry?: CooldownEntry }
 	| { status: "no-auth" };
