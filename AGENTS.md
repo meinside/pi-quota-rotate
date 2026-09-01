@@ -19,6 +19,10 @@ Breaking any of these is a behaviour change, not a refactor:
   stays compatible with them by not joining in.
 - **Only quota and rate-limit failures rotate.** Auth, context overflow, 5xx and
   network failures belong to pi.
+- **Record first, then decide.** The cooldown for a failure is written before any
+  reason to suppress the switch is consulted. Observing is not acting; a
+  suppressed switch that also loses the observation leaves `/quota`, the shared
+  state file and the backoff escalation all blind.
 - **Only models from the user's chain** (config `chain`, else scoped models).
   Never fall back to the whole catalogue.
 - **Never rotate API keys or accounts.** Single account per provider, always

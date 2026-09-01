@@ -280,7 +280,20 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", async (_event, ctx) => {
 		const failure = pending;
 		pending = undefined;
-		if (!failure || !config.enabled || paused || !store) return;
+		if (!failure || !config.enabled || !store) return;
+
+		// What the failure taught us is recorded first and unconditionally. Learning
+		// that a model is out of quota is not the same as acting on it: every reason to
+		// suppress a switch below is about the switch, not about the fact. Without this,
+		// a suppressed failure leaves no cooldown at all — `/quota` shows the model as
+		// ready, other pi processes waste a request on it, and the escalating backoff
+		// never sees the failure.
+		recordFailure(failure.key, failure.classification);
+
+		if (paused) {
+			updateStatus(ctx);
+			return;
+		}
 		if (manualOverrideUntil > Date.now()) {
 			updateStatus(ctx);
 			return;
@@ -289,9 +302,10 @@ export default function (pi: ExtensionAPI) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
 			}
+			updateStatus(ctx);
 			return;
 		}
-		await rotate(ctx, failure);
+		await switchAway(ctx, failure.key, failure.classification.detail);
 	});
 
 	/** A model change the extension did not make is treated as the user's choice. */
@@ -323,12 +337,11 @@ export default function (pi: ExtensionAPI) {
 
 	// ------------------------------------------------------------ rotation
 
-	async function rotate(ctx: ExtensionContext, failure: PendingSwitch): Promise<void> {
+	function recordFailure(key: string, classification: Classification): void {
 		if (!store) return;
 		const now = Date.now();
-		const entry = nextCooldown(failure.classification, store.current().cooldowns[failure.key], config, now);
-		store.setCooldown(failure.key, entry);
-		await switchAway(ctx, failure.key, failure.classification.detail);
+		const entry = nextCooldown(classification, store.current().cooldowns[key], config, now);
+		store.setCooldown(key, entry);
 	}
 
 	/**

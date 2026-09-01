@@ -172,6 +172,12 @@ The rest follows from those:
 - **Only quota and rate-limit failures rotate.** Auth failures, context overflow,
   server errors and network trouble are pi's business; switching models would not
   fix them and would only confuse the transcript.
+- **A failure is recorded even when the switch is suppressed.** Learning that a
+  model is out of quota and acting on it are separate: whatever holds a switch
+  back — `/quota off`, a manual pick, the per-run rotation limit — the cooldown is
+  still written. Otherwise `/quota` would show an exhausted model as ready, other
+  pi processes would spend a request rediscovering it, and the escalating backoff
+  would never count the failure.
 - **Cooldowns are estimates.** Providers rarely report remaining quota, so a
   model that just failed is set aside for as long as it said to wait, or for a
   default that grows on repeated failures (1 min → 5 → 30 → 6 h). A wrong guess
