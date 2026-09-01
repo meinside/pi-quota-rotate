@@ -27,6 +27,8 @@ import { classifyQuota, normalizeForDedup, piWillRetry, splitAnnotations } from 
 import { ASK_TIMEOUT_MS, DEFAULTS, FAILURE_MEMORY_MS, loadConfig, stateDir } from "./config.ts";
 import { earliestUnblockAt, isBlocked, nextCooldown, pruneCooldowns } from "./cooldown.ts";
 import { parseRetryAfterHeader } from "./duration.ts";
+import { judgeManualOverride, noteManualSelection, overrideHoldsUntil, spendException } from "./override.ts";
+import type { ManualOverride } from "./override.ts";
 import { isMutatingTool, resumeAction, resumeInstruction } from "./policy.ts";
 import { formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "./render.ts";
 import type { StatusHeader, StatusRow } from "./render.ts";
@@ -68,7 +70,7 @@ export default function (pi: ExtensionAPI) {
 	/** Whether anything with side effects has run since the user's last prompt. */
 	let mutatingToolRan = false;
 	let paused = false;
-	let manualOverrideUntil = 0;
+	let manualOverride: ManualOverride | undefined;
 	let expectedSelfSwitch: string | undefined;
 	/** A startup switch, recorded once the transcript is listening. */
 	let startupNotice: SwitchEntryData | undefined;
@@ -280,18 +282,43 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", async (_event, ctx) => {
 		const failure = pending;
 		pending = undefined;
-		if (!failure || !config.enabled || paused || !store) return;
-		if (manualOverrideUntil > Date.now()) {
+		if (!failure || !config.enabled || !store) return;
+
+		// What the failure taught us is recorded first and unconditionally. Learning
+		// that a model is out of quota is not the same as acting on it: every reason to
+		// suppress a switch below is about the switch, not about the fact. Without this,
+		// a suppressed failure leaves no cooldown at all — `/quota` shows the model as
+		// ready, other pi processes waste a request on it, and the escalating backoff
+		// never sees the failure.
+		recordFailure(failure.key, failure.classification);
+
+		if (paused) {
 			updateStatus(ctx);
 			return;
 		}
+
+		const verdict = judgeManualOverride({
+			override: manualOverride,
+			failureKey: failure.key,
+			reason: failure.classification.kind,
+			now: Date.now(),
+		});
+		if (verdict === "hold") {
+			updateStatus(ctx);
+			return;
+		}
+		// The chosen model is the one that ran out, so the choice is spent rather than
+		// merely postponed: the models it was shielding are free to rotate from here.
+		if (verdict === "yield" && manualOverride) manualOverride = spendException(manualOverride);
+
 		if (rotationsThisRun >= config.maxRotationsPerRun) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
 			}
+			updateStatus(ctx);
 			return;
 		}
-		await rotate(ctx, failure);
+		await switchAway(ctx, failure.key, failure.classification.detail);
 	});
 
 	/** A model change the extension did not make is treated as the user's choice. */
@@ -300,7 +327,7 @@ export default function (pi: ExtensionAPI) {
 		if (expectedSelfSwitch === key) {
 			expectedSelfSwitch = undefined;
 		} else if (event.source !== "restore") {
-			manualOverrideUntil = Date.now() + config.manualOverrideGraceMs;
+			manualOverride = noteManualSelection(manualOverride, key, Date.now(), config.manualOverrideGraceMs);
 		}
 		updateStatus(ctx);
 	});
@@ -323,12 +350,11 @@ export default function (pi: ExtensionAPI) {
 
 	// ------------------------------------------------------------ rotation
 
-	async function rotate(ctx: ExtensionContext, failure: PendingSwitch): Promise<void> {
+	function recordFailure(key: string, classification: Classification): void {
 		if (!store) return;
 		const now = Date.now();
-		const entry = nextCooldown(failure.classification, store.current().cooldowns[failure.key], config, now);
-		store.setCooldown(failure.key, entry);
-		await switchAway(ctx, failure.key, failure.classification.detail);
+		const entry = nextCooldown(classification, store.current().cooldowns[key], config, now);
+		store.setCooldown(key, entry);
 	}
 
 	/**
@@ -540,7 +566,7 @@ export default function (pi: ExtensionAPI) {
 			paused,
 			rotationsThisRun,
 			maxRotationsPerRun: config.maxRotationsPerRun,
-			manualOverrideUntil,
+			manualOverrideUntil: overrideHoldsUntil(manualOverride, currentKey, now),
 			chainSource,
 		};
 		const unmatched = Object.keys(store?.current().unmatched ?? {}).length;

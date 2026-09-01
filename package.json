@@ -1,6 +1,6 @@
 {
 	"name": "pi-quota-rotate",
-	"version": "0.0.1",
+	"version": "0.0.2",
 	"description": "Pi extension that rotates to the next model in a chain when the current one runs out of quota",
 	"keywords": [
 		"pi",

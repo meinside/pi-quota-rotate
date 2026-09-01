@@ -22,7 +22,7 @@ pi install git:github.com/meinside/pi-quota-rotate
 Pin a tag or commit if you prefer:
 
 ```bash
-pi install git:github.com/meinside/pi-quota-rotate@v0.0.1
+pi install git:github.com/meinside/pi-quota-rotate@v0.0.2
 ```
 
 From a local checkout, without cloning or pushing anywhere:
@@ -83,13 +83,26 @@ the settings in a `quotaRotate` key.
 | `waitAndResume` | `false` | When every model is blocked, wait for the earliest cooldown to expire and continue automatically instead of stopping |
 | `defaultCooldownMs.transient` | `60000` | Assumed wait after a rate limit that came with no `Retry-After` |
 | `defaultCooldownMs.hardQuota` | `21600000` | Assumed wait after a budget or daily limit with no stated reset |
-| `manualOverrideGraceMs` | `900000` | How long picking a model by hand suppresses automatic rotation |
+| `manualOverrideGraceMs` | `900000` | How long picking a model by hand suppresses automatic rotation (see below) |
 | `classify.hardQuota` | `[]` | Extra regexes that mean "out of quota" |
 | `classify.transient` | `[]` | Extra regexes that mean "throttled" |
 | `recordUnmatched` | `true` | Collect error shapes no pattern recognized, for `/quota unmatched` |
 
 `QUOTA_ROTATE_DIR` moves the state file somewhere other than
 `<pi agent dir>/quota-rotate/`.
+
+### Picking a model by hand
+
+Choosing a model with Ctrl+P is an instruction, so rotation stays out of the way
+for `manualOverrideGraceMs` afterwards. That instruction assumes the model can
+answer, though, so it yields **once**: if the model you picked is itself the one
+that runs out of quota, the extension moves on rather than leaving you with a
+dead turn — which is the work it exists to save you.
+
+Picking that same model again inside the window is a considered decision, since
+`/quota` shows it cooling down, and it is then held for the rest of the window,
+quota failures included. A short throttle (`⏳`) never overrules your pick: pi
+waits it out. `/quota off` holds everything, indefinitely.
 
 ### Continuing the work
 
@@ -172,6 +185,12 @@ The rest follows from those:
 - **Only quota and rate-limit failures rotate.** Auth failures, context overflow,
   server errors and network trouble are pi's business; switching models would not
   fix them and would only confuse the transcript.
+- **A failure is recorded even when the switch is suppressed.** Learning that a
+  model is out of quota and acting on it are separate: whatever holds a switch
+  back — `/quota off`, a manual pick, the per-run rotation limit — the cooldown is
+  still written. Otherwise `/quota` would show an exhausted model as ready, other
+  pi processes would spend a request rediscovering it, and the escalating backoff
+  would never count the failure.
 - **Cooldowns are estimates.** Providers rarely report remaining quota, so a
   model that just failed is set aside for as long as it said to wait, or for a
   default that grows on repeated failures (1 min → 5 → 30 → 6 h). A wrong guess

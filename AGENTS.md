@@ -19,6 +19,14 @@ Breaking any of these is a behaviour change, not a refactor:
   stays compatible with them by not joining in.
 - **Only quota and rate-limit failures rotate.** Auth, context overflow, 5xx and
   network failures belong to pi.
+- **Record first, then decide.** The cooldown for a failure is written before any
+  reason to suppress the switch is consulted. Observing is not acting; a
+  suppressed switch that also loses the observation leaves `/quota`, the shared
+  state file and the backoff escalation all blind.
+- **A manual pick yields once.** A hard-quota failure of the hand-picked model
+  itself rotates anyway (`src/override.ts`); picking the same model again inside
+  the window is deliberate and is then held, throttles never override a pick, and
+  the spent exception must not go on shielding the rest of the chain.
 - **Only models from the user's chain** (config `chain`, else scoped models).
   Never fall back to the whole catalogue.
 - **Never rotate API keys or accounts.** Single account per provider, always
@@ -51,6 +59,17 @@ check` occasionally, or when something misbehaves after a pi upgrade. Running
 `test/mock-provider.ts` fails on demand (see README). Drive it with
 `pi --mode rpc`, not `-p`: non-interactive modes exit before the continuation
 runs, so a switch looks like it did nothing.
+
+Two things that waste a run: the global `quota-rotate.json` chain wins over
+`--models`, so point `PI_CODING_AGENT_DIR` at a scratch dir with a mock chain or
+the rotation goes to real providers; and pi's own retries (2+4+8s) must finish
+before `agent_settled`, so allow ~30s per failing turn or the session is torn
+down mid-settle and `pi.*` throws `ctx is stale`.
+
+A second *manual* pick cannot be faked from an extension: `pi.setModel()` in
+`before_agent_start` or `message_end` does not take effect for the request that
+is already being prepared. Repeat-pick behaviour is covered by
+`test/override.test.ts`; end-to-end it needs a real Ctrl+P.
 
 ## Docs
 
