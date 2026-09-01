@@ -22,7 +22,7 @@ pi install git:github.com/meinside/pi-quota-rotate
 Pin a tag or commit if you prefer:
 
 ```bash
-pi install git:github.com/meinside/pi-quota-rotate@v0.0.1
+pi install git:github.com/meinside/pi-quota-rotate@v0.0.2
 ```
 
 From a local checkout, without cloning or pushing anywhere:
