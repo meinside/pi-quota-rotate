@@ -12,6 +12,12 @@
  * moved away, picking the same model again inside the same window is a
  * considered decision — the user can see it is cooling down — and that choice is
  * honoured for the rest of the window, quota failures included.
+ *
+ * Only a *manual* re-selection counts as that decision. The extension can land
+ * back on the same model on its own, because the chain is scanned from the top
+ * and a cooldown may have expired in the meantime; reading its own switch as the
+ * user's second choice would hold a model nobody re-picked and end the rotation
+ * one model in.
  */
 
 import type { Kind } from "./types.ts";
@@ -24,6 +30,8 @@ export interface ManualOverride {
 	until: number;
 	/** Whether the one-off yield on a quota failure has already been spent. */
 	exceptionUsed: boolean;
+	/** Whether the user picked this model again *after* the exception was spent. */
+	reaffirmed: boolean;
 }
 
 /**
@@ -42,7 +50,7 @@ export function noteManualSelection(
 	graceMs: number,
 ): ManualOverride {
 	const repeat = previous !== undefined && previous.key === key && previous.until > now && previous.exceptionUsed;
-	return { key, until: now + graceMs, exceptionUsed: repeat };
+	return { key, until: now + graceMs, exceptionUsed: repeat, reaffirmed: repeat };
 }
 
 /** Mark the one-off exception as used, so the next choice of the same model sticks. */
@@ -53,9 +61,10 @@ export function spendException(override: ManualOverride): ManualOverride {
 /**
  * What a manual choice means for a failure that just happened.
  *
- * A failure of some *other* model after the exception was spent is the chain
- * already running: the manual choice was abandoned then, so it must not block
- * the rest of the chain now.
+ * A spent exception means the extension has already moved off the chosen model,
+ * so the choice has been abandoned and shields nothing — not the rest of the
+ * chain, and not the chosen model itself, which rotation may well have come back
+ * to. Only a manual re-selection (`reaffirmed`) revives the hold.
  */
 export function judgeManualOverride(input: {
 	override: ManualOverride | undefined;
@@ -65,7 +74,8 @@ export function judgeManualOverride(input: {
 }): OverrideVerdict {
 	const { override, failureKey, reason, now } = input;
 	if (override === undefined || override.until <= now) return "inactive";
-	if (override.key !== failureKey) return override.exceptionUsed ? "inactive" : "hold";
+	if (override.exceptionUsed && !override.reaffirmed) return "inactive";
+	if (override.key !== failureKey) return "hold";
 	if (reason === "hard-quota" && !override.exceptionUsed) return "yield";
 	return "hold";
 }

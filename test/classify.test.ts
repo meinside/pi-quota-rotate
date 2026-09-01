@@ -25,6 +25,26 @@ const OVERFLOW =
 	'400: {"error":{"message":"This model\'s maximum context length is 128000 tokens.","code":"context_length_exceeded"}}';
 const BAD_KEY = '401: {"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}';
 const SERVER_ERROR = '503: {"error":{"message":"Service Unavailable"}}';
+/** Gemini free tier, per-minute variant: same prose as the daily one, different quota id. */
+const GOOGLE_PER_MINUTE =
+	'429: {"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.\\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 10\\nPlease retry in 21.5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generate_content_free_tier_requests","quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"21s"}]}}';
+
+test("the length of the window is judged on evidence, not on the word 'quota'", () => {
+	// Both bodies read "You exceeded your current quota" and both are hard-quota; only
+	// the quota id says whether the window is a day or a minute, and only the daily one
+	// may have its seconds-long retry delay overruled.
+	const daily = classifyQuota({ errorMessage: GOOGLE_QUOTA });
+	assert.equal(daily.kind, "hard-quota");
+	assert.equal(daily.periodic, true, "quotaId ...PerDayPerProjectPerModel is the evidence");
+
+	const perMinute = classifyQuota({ errorMessage: GOOGLE_PER_MINUTE });
+	assert.equal(perMinute.kind, "hard-quota");
+	assert.equal(perMinute.periodic, false, "a per-minute id must not be parked like a daily budget");
+	assert.equal(perMinute.retryAfterMs, 21_500, "and its own delay is the one that counts");
+
+	assert.equal(classifyQuota({ errorMessage: GROQ_DAILY }).periodic, true);
+	assert.equal(classifyQuota({ errorMessage: ANTHROPIC_CREDITS }).periodic, false, "no window is stated at all");
+});
 
 test("quota exhaustion is recognized across provider body shapes", () => {
 	for (const text of [OPENAI_QUOTA, GOOGLE_QUOTA, ANTHROPIC_CREDITS]) {

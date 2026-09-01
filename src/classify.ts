@@ -171,7 +171,15 @@ const HARD_QUOTA = pattern([
 	"FreeUsageLimitError",
 ]);
 
-/** A limit measured in days or months rather than seconds. */
+/**
+ * A limit measured in days or months rather than seconds.
+ *
+ * Matched against the error text *and* the flattened JSON fields, so a quota id
+ * like `GenerateRequestsPerDayPerProjectPerModel-FreeTier` counts as evidence
+ * even when the prose does not say "daily". That id is what separates a genuine
+ * daily budget from a per-minute throttle, and the two must not share a cooldown
+ * length.
+ */
 const PERIODIC_LIMIT = pattern([
 	"per.?day",
 	"perday",
@@ -256,7 +264,15 @@ export function classifyQuota(input: ClassifyInput): Classification {
 	const extraTransient = input.extra?.transient ?? [];
 
 	if (matchesAny(haystack, extraHard) || HARD_QUOTA.test(haystack) || status === 402) {
-		return { kind: "hard-quota", detail: "quota or credit exhausted", ...retryAfter, periodic: true };
+		// `periodic` says the *window* is known to be long, which is a different claim
+		// from "the budget is exhausted": a per-minute throttle can also be phrased as
+		// an exceeded quota. Only real evidence of a day/month window sets it.
+		return {
+			kind: "hard-quota",
+			detail: "quota or credit exhausted",
+			...retryAfter,
+			periodic: PERIODIC_LIMIT.test(haystack),
+		};
 	}
 
 	const rateLimited = status === 429 || RATE_LIMIT.test(haystack) || matchesAny(haystack, extraTransient);

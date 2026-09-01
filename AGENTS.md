@@ -26,13 +26,30 @@ Breaking any of these is a behaviour change, not a refactor:
 - **A manual pick yields once.** A hard-quota failure of the hand-picked model
   itself rotates anyway (`src/override.ts`); picking the same model again inside
   the window is deliberate and is then held, throttles never override a pick, and
-  the spent exception must not go on shielding the rest of the chain.
+  the spent exception must not go on shielding the rest of the chain. Only a
+  *manual* re-selection revives the hold: rotation can land back on the picked
+  model by itself, and reading that as the user's second choice ends the rotation
+  one model in.
+- **One attempt per model per run.** A cooldown can expire mid-run, so the chain
+  scan skips models that already failed since the user's prompt. Without it,
+  rotation bounces between the top entries and never reaches the rest.
+- **A run is the user's request, not a turn.** A switch continues by sending a
+  message, so pi starts another turn for the same work. Everything counted per run
+  — rotation budget, failed models, whether a mutating tool has run — lives in
+  `src/run.ts` and survives that boundary; resetting it there makes
+  `maxRotationsPerRun` unreachable, lets rotation return to a model that just
+  failed, and quietly loosens the `resume` policy the longer the work has been
+  moved around.
+- **Never rotate API keys or accounts.** Single account per provider, never retry
+  before `Retry-After`. This is a scope decision, not an unimplemented feature.
+  A stated wait may be *extended* when the same error calls the limit daily or
+  monthly (`periodicFloorMs`), because providers do answer a per-day quota with
+  "retry in 46s"; it is never shortened.
 - **Only models from the user's chain** (config `chain`, else scoped models).
   Never fall back to the whole catalogue.
-- **Never rotate API keys or accounts.** Single account per provider, always
-  honour `Retry-After`. This is a scope decision, not an unimplemented feature.
 - **Logic stays out of `src/index.ts`.** That file is the only one that touches
-  pi; everything else is pure and unit-tested.
+  pi; everything else is pure and unit-tested. Run state included: it is state
+  with rules, so it belongs in `src/run.ts` where those rules can be tested.
 
 ## Traps already paid for
 

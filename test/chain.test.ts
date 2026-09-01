@@ -81,6 +81,22 @@ test("scanning starts at the top, so work returns to the preferred model", () =>
 	assert.equal(target?.key, "google/gemini-2.5-flash", "an expired cooldown makes the model preferred again");
 });
 
+test("a model that already failed this run is skipped even once its cooldown expires", () => {
+	// Providers can answer a daily limit with "retry in 46s": without this, the first
+	// entry becomes selectable again mid-run and rotation bounces between the top two
+	// models instead of reaching the rest of the chain.
+	const chain = resolveChain(["google/gemini-2.5-flash", "groq/llama-3.3-70b", "cerebras/qwen-3-coder"], CATALOGUE);
+	const target = pickNext({
+		chain,
+		currentKey: "groq/llama-3.3-70b",
+		cooldowns: { "google/gemini-2.5-flash": blocked(NOW - 1) },
+		now: NOW,
+		hasAuth: () => true,
+		triedThisRun: new Set(["google/gemini-2.5-flash"]),
+	});
+	assert.equal(target?.key, "cerebras/qwen-3-coder");
+});
+
 test("models without credentials are never selected", () => {
 	const chain = resolveChain(["groq/llama-3.3-70b", "cerebras/qwen-3-coder"], CATALOGUE);
 	const target = pickNext({
@@ -113,6 +129,12 @@ test("per-candidate state distinguishes current, ready, cooling and unusable", (
 	assert.equal(stateOf(chain[0] as never, context).status, "current");
 	assert.equal(stateOf(chain[1] as never, context).status, "blocked");
 	assert.equal(stateOf(chain[2] as never, context).status, "no-auth");
+	assert.equal(
+		stateOf(chain[1] as never, { ...context, currentKey: undefined, cooldowns: {}, triedThisRun: new Set(["groq/llama-3.3-70b"]) })
+			.status,
+		"tried",
+		"a model whose cooldown expired but which failed this run is not reported as ready",
+	);
 });
 
 test("keys are provider-qualified", () => {

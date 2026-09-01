@@ -87,6 +87,15 @@ export interface PickContext {
 	cooldowns: Record<string, CooldownEntry>;
 	now: number;
 	hasAuth: (candidate: Candidate) => boolean;
+	/**
+	 * Models that already failed during this run.
+	 *
+	 * A cooldown can expire mid-run — providers sometimes ask to be retried in
+	 * seconds — and scanning from the top would then hand the work straight back to
+	 * a model that just failed, so rotation bounces between the first entries and
+	 * never reaches the rest of the chain. Within one run a model gets one attempt.
+	 */
+	triedThisRun?: ReadonlySet<string>;
 }
 
 /**
@@ -99,6 +108,7 @@ export interface PickContext {
 export function pickNext(context: PickContext): Candidate | undefined {
 	for (const candidate of context.chain) {
 		if (candidate.key === context.currentKey) continue;
+		if (context.triedThisRun?.has(candidate.key)) continue;
 		if (isBlocked(context.cooldowns[candidate.key], context.now)) continue;
 		if (!context.hasAuth(candidate)) continue;
 		return candidate;
@@ -112,5 +122,6 @@ export function stateOf(candidate: Candidate, context: Omit<PickContext, "chain"
 	if (!context.hasAuth(candidate)) return { status: "no-auth" };
 	const entry = context.cooldowns[candidate.key];
 	if (isBlocked(entry, context.now) && entry) return { status: "blocked", entry };
+	if (context.triedThisRun?.has(candidate.key)) return { status: "tried", entry };
 	return { status: "ready" };
 }

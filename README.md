@@ -22,7 +22,7 @@ pi install git:github.com/meinside/pi-quota-rotate
 Pin a tag or commit if you prefer:
 
 ```bash
-pi install git:github.com/meinside/pi-quota-rotate@v0.0.2
+pi install git:github.com/meinside/pi-quota-rotate@v0.0.3
 ```
 
 From a local checkout, without cloning or pushing anywhere:
@@ -78,11 +78,12 @@ the settings in a `quotaRotate` key.
 |---|---|---|
 | `enabled` | `true` | Turn the extension off without uninstalling it |
 | `chain` | `[]` | Rotation order as `provider/modelId`. A trailing `*` matches a model id prefix (`google/gemini-2.5-*`). Empty falls back to scoped models |
-| `maxRotationsPerRun` | `4` | Switches allowed per user prompt, so a bad chain cannot spin |
+| `maxRotationsPerRun` | `4` | Switches allowed per user prompt — counted across the continuations a switch triggers, so a chain longer than this stops partway and says so. Raise it to walk a longer chain in one turn |
 | `resume` | `"always"` | Whether a switch also continues the work: `"always"`, `"ask"`, `"unless-tools-ran"`, `"never"` (see below) |
 | `waitAndResume` | `false` | When every model is blocked, wait for the earliest cooldown to expire and continue automatically instead of stopping |
 | `defaultCooldownMs.transient` | `60000` | Assumed wait after a rate limit that came with no `Retry-After` |
 | `defaultCooldownMs.hardQuota` | `21600000` | Assumed wait after a budget or daily limit with no stated reset |
+| `periodicFloorMs` | `1800000` | Shortest cooldown for a failure the provider itself calls a daily or monthly limit, however soon it asks to be retried (see below) |
 | `manualOverrideGraceMs` | `900000` | How long picking a model by hand suppresses automatic rotation (see below) |
 | `classify.hardQuota` | `[]` | Extra regexes that mean "out of quota" |
 | `classify.transient` | `[]` | Extra regexes that mean "throttled" |
@@ -101,8 +102,33 @@ dead turn — which is the work it exists to save you.
 
 Picking that same model again inside the window is a considered decision, since
 `/quota` shows it cooling down, and it is then held for the rest of the window,
-quota failures included. A short throttle (`⏳`) never overrules your pick: pi
-waits it out. `/quota off` holds everything, indefinitely.
+quota failures included. Only your own second pick counts as that decision:
+rotation may come back to the model on its own once its cooldown expires, and
+that does not revive the hold. A short throttle (`⏳`) never overrules your pick:
+pi waits it out. `/quota off` holds everything, indefinitely. When a hold does
+stop a rotation, the session says so rather than leaving a dead turn unexplained.
+
+### When the provider's own answer is not usable
+
+Google's free tier answers a *daily* limit with `Please retry in 46s` and a
+`quotaId` of `GenerateRequestsPerDayPerProjectPerModel-FreeTier`. Taken at face
+value, that 46s puts an exhausted model back at the top of the chain within the
+same turn, and rotation ping-pongs between the first two entries instead of
+moving down the list. So when the error itself describes a per-day or per-month
+window, the stated delay is treated as a lower bound and the model is set aside
+for at least `periodicFloorMs` (shown as an estimate, `~`, in `/quota`). Nothing
+else is affected: a per-minute throttle keeps the provider's own delay.
+
+On top of that, a model that already failed during the current run is not tried
+again in that run even if its cooldown expires meanwhile — `/quota` shows it as
+`↺ tried this run`. Waiting a cooldown out (`waitAndResume`) clears that, since
+waiting is the whole point of a second attempt.
+
+A "run" here means the work behind one prompt of yours, not one agent turn: a
+switch continues by sending a new message, so pi starts another turn for the same
+task. The rotation budget, the failed-model set and "has anything with side
+effects run yet" are all counted across that boundary and reset when you type
+something new.
 
 ### Continuing the work
 
@@ -195,6 +221,8 @@ The rest follows from those:
   model that just failed is set aside for as long as it said to wait, or for a
   default that grows on repeated failures (1 min → 5 → 30 → 6 h). A wrong guess
   costs one wasted request, which is the reason estimating is acceptable here.
+  A provider-stated wait is never shortened; it is only ever extended, and only
+  when the same error calls the limit daily or monthly.
 - **Cooldowns outlive the session.** A new session that would start on a model
   known to be exhausted is moved to a usable one before its first request.
 - **The thinking level is carried across switches.** pi recomputes it from the
@@ -231,8 +259,13 @@ are `quota`, `rate`, `server` and `ok:<text>`, consumed in order.
 Notes for anyone changing this:
 
 - `src/index.ts` is the only file that touches pi. Everything else
-  (`classify.ts`, `cooldown.ts`, `chain.ts`, `policy.ts`, `render.ts`, `state.ts`,
-  `config.ts`) is pure and unit-tested, so behaviour changes belong there.
+  (`classify.ts`, `cooldown.ts`, `chain.ts`, `policy.ts`, `render.ts`, `run.ts`,
+  `state.ts`, `config.ts`) is pure and unit-tested, so behaviour changes belong
+  there.
+- `run.ts` holds what is counted per *run* rather than per turn. A switch
+  continues by sending a message, which starts another turn for the same work, so
+  the rotation budget, the models already tried and "has a mutating tool run" all
+  have to cross that boundary.
 - `classify.ts` keeps two separate functions: `classifyQuota()` decides whether
   and for how long to set a model aside, while `piWillRetry()` mirrors pi's own
   classifier purely so the status line can say "waiting for pi's retry". Nothing
