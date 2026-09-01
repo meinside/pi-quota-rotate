@@ -83,13 +83,26 @@ the settings in a `quotaRotate` key.
 | `waitAndResume` | `false` | When every model is blocked, wait for the earliest cooldown to expire and continue automatically instead of stopping |
 | `defaultCooldownMs.transient` | `60000` | Assumed wait after a rate limit that came with no `Retry-After` |
 | `defaultCooldownMs.hardQuota` | `21600000` | Assumed wait after a budget or daily limit with no stated reset |
-| `manualOverrideGraceMs` | `900000` | How long picking a model by hand suppresses automatic rotation |
+| `manualOverrideGraceMs` | `900000` | How long picking a model by hand suppresses automatic rotation (see below) |
 | `classify.hardQuota` | `[]` | Extra regexes that mean "out of quota" |
 | `classify.transient` | `[]` | Extra regexes that mean "throttled" |
 | `recordUnmatched` | `true` | Collect error shapes no pattern recognized, for `/quota unmatched` |
 
 `QUOTA_ROTATE_DIR` moves the state file somewhere other than
 `<pi agent dir>/quota-rotate/`.
+
+### Picking a model by hand
+
+Choosing a model with Ctrl+P is an instruction, so rotation stays out of the way
+for `manualOverrideGraceMs` afterwards. That instruction assumes the model can
+answer, though, so it yields **once**: if the model you picked is itself the one
+that runs out of quota, the extension moves on rather than leaving you with a
+dead turn — which is the work it exists to save you.
+
+Picking that same model again inside the window is a considered decision, since
+`/quota` shows it cooling down, and it is then held for the rest of the window,
+quota failures included. A short throttle (`⏳`) never overrules your pick: pi
+waits it out. `/quota off` holds everything, indefinitely.
 
 ### Continuing the work
 

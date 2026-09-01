@@ -27,6 +27,8 @@ import { classifyQuota, normalizeForDedup, piWillRetry, splitAnnotations } from 
 import { ASK_TIMEOUT_MS, DEFAULTS, FAILURE_MEMORY_MS, loadConfig, stateDir } from "./config.ts";
 import { earliestUnblockAt, isBlocked, nextCooldown, pruneCooldowns } from "./cooldown.ts";
 import { parseRetryAfterHeader } from "./duration.ts";
+import { judgeManualOverride, noteManualSelection, overrideHoldsUntil, spendException } from "./override.ts";
+import type { ManualOverride } from "./override.ts";
 import { isMutatingTool, resumeAction, resumeInstruction } from "./policy.ts";
 import { formatExhausted, formatHeld, formatStatus, formatSwitch, formatUnmatched } from "./render.ts";
 import type { StatusHeader, StatusRow } from "./render.ts";
@@ -68,7 +70,7 @@ export default function (pi: ExtensionAPI) {
 	/** Whether anything with side effects has run since the user's last prompt. */
 	let mutatingToolRan = false;
 	let paused = false;
-	let manualOverrideUntil = 0;
+	let manualOverride: ManualOverride | undefined;
 	let expectedSelfSwitch: string | undefined;
 	/** A startup switch, recorded once the transcript is listening. */
 	let startupNotice: SwitchEntryData | undefined;
@@ -294,10 +296,21 @@ export default function (pi: ExtensionAPI) {
 			updateStatus(ctx);
 			return;
 		}
-		if (manualOverrideUntil > Date.now()) {
+
+		const verdict = judgeManualOverride({
+			override: manualOverride,
+			failureKey: failure.key,
+			reason: failure.classification.kind,
+			now: Date.now(),
+		});
+		if (verdict === "hold") {
 			updateStatus(ctx);
 			return;
 		}
+		// The chosen model is the one that ran out, so the choice is spent rather than
+		// merely postponed: the models it was shielding are free to rotate from here.
+		if (verdict === "yield" && manualOverride) manualOverride = spendException(manualOverride);
+
 		if (rotationsThisRun >= config.maxRotationsPerRun) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
@@ -314,7 +327,7 @@ export default function (pi: ExtensionAPI) {
 		if (expectedSelfSwitch === key) {
 			expectedSelfSwitch = undefined;
 		} else if (event.source !== "restore") {
-			manualOverrideUntil = Date.now() + config.manualOverrideGraceMs;
+			manualOverride = noteManualSelection(manualOverride, key, Date.now(), config.manualOverrideGraceMs);
 		}
 		updateStatus(ctx);
 	});
@@ -553,7 +566,7 @@ export default function (pi: ExtensionAPI) {
 			paused,
 			rotationsThisRun,
 			maxRotationsPerRun: config.maxRotationsPerRun,
-			manualOverrideUntil,
+			manualOverrideUntil: overrideHoldsUntil(manualOverride, currentKey, now),
 			chainSource,
 		};
 		const unmatched = Object.keys(store?.current().unmatched ?? {}).length;
