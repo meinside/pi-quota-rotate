@@ -136,12 +136,21 @@ export default function (pi: ExtensionAPI) {
 				pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines: formatUnmatched(store?.current().unmatched ?? {}) });
 				return;
 			}
-			if (argument.startsWith("reset")) {
+			if (argument === "reset" || argument.startsWith("reset ")) {
 				const target = argument.slice("reset".length).trim();
 				if (!store) return;
-				if (target.length === 0) store.clearAllCooldowns();
-				else store.clearCooldown(target);
-				ctx.ui.notify(`quota-rotate: cleared cooldown for ${target.length === 0 ? "all models" : target}`, "info");
+				if (target.length === 0) {
+					store.clearAllCooldowns();
+					ctx.ui.notify("quota-rotate: cleared cooldown for all models", "info");
+				} else if (store.current().cooldowns[target] === undefined) {
+					// Silently "clearing" a key that was never there reads as success and hides a
+					// typo in a model name until the next failure.
+					ctx.ui.notify(`quota-rotate: no cooldown recorded for ${target}`, "warning");
+					return;
+				} else {
+					store.clearCooldown(target);
+					ctx.ui.notify(`quota-rotate: cleared cooldown for ${target}`, "info");
+				}
 				refreshExhaustedWidget(ctx);
 				updateStatus(ctx);
 				return;
@@ -252,12 +261,23 @@ export default function (pi: ExtensionAPI) {
 		run = startFreshRun();
 	});
 
-	/** HTTP status and `Retry-After` are the most reliable signals, when the provider exposes them. */
+	/**
+	 * HTTP status and `Retry-After` are the most reliable signals, but pi only
+	 * reports a provider response once the request came back without throwing, so
+	 * this fires on the success path and (depending on the api) not at all for the
+	 * failure we care about. Anything below 400 is therefore not evidence about a
+	 * later failure: keeping it would hide the status pi wrote into the error text.
+	 */
 	pi.on("after_provider_response", (event) => {
-		lastResponse = {
-			status: event.status,
-			retryAfterMs: parseRetryAfterHeader(event.headers["retry-after"], Date.now()),
-		};
+		lastResponse =
+			event.status >= 400
+				? { status: event.status, retryAfterMs: parseRetryAfterHeader(event.headers["retry-after"], Date.now()) }
+				: undefined;
+	});
+
+	/** A new request makes any earlier response — and its `Retry-After` — irrelevant. */
+	pi.on("before_provider_request", () => {
+		lastResponse = undefined;
 	});
 
 	/**
@@ -270,7 +290,9 @@ export default function (pi: ExtensionAPI) {
 
 		if (message.stopReason !== "error") {
 			pending = undefined;
-			if (store && message.provider && message.model) {
+			// An aborted turn says nothing about the model's quota, so it must not clear a
+			// cooldown — and with it the failure count the escalation depends on.
+			if (store && message.stopReason !== "aborted" && message.provider && message.model) {
 				const key = keyOf(message.provider, message.model);
 				if (store.current().cooldowns[key]) store.clearCooldown(key);
 			}
@@ -495,15 +517,15 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Ask the new model to pick the work up. Deferred by a tick so pi finishes
-	 * settling the previous run before a new one starts.
-	 */
-	/**
 	 * Ask the new model to pick the work up.
 	 *
 	 * Called straight from the settled handler: pi queues the message and starts the
 	 * next run on its own, so no deferral is needed. Deferring would be actively
 	 * wrong, because the session can be torn down before a timer fires.
+	 *
+	 * `pi.sendMessage()` reports a delivery failure to pi rather than to us, so the
+	 * catch only covers a synchronous refusal; the continuation flag is bounded by
+	 * the user's next input either way.
 	 */
 	function resume(fromKey: string, toKey: string): void {
 		try {

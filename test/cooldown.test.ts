@@ -179,6 +179,59 @@ test("a hard quota failure starts from the long default", () => {
 	assert.equal(entry.blockedUntil - NOW, DEFAULTS.defaultCooldownMs.hardQuota);
 });
 
+test("an undated budget failure is not escalated by throttles the provider dated itself", () => {
+	// Observed on Google's and Groq's free tiers: per-minute 429s arrive with their own
+	// "retry in 20s", so they escalate nothing, but they were still counted — and the
+	// first budget failure with no stated reset then started at 6h x 360, the 24h clamp.
+	const stated: Classification = { kind: "transient", detail: "rate limited", retryAfterMs: 20_000, retryAfterSource: "body" };
+	let entry = nextCooldown(stated, undefined, DEFAULTS, NOW);
+	for (let i = 0; i < 2; i++) entry = nextCooldown(stated, entry, DEFAULTS, NOW);
+	assert.equal(entry.failureCount, 3, "the throttles are still counted");
+
+	const budget = nextCooldown({ kind: "hard-quota", detail: "quota or credit exhausted" }, entry, DEFAULTS, NOW);
+
+	assert.equal(
+		budget.blockedUntil - NOW,
+		DEFAULTS.defaultCooldownMs.hardQuota,
+		"the first undated budget failure starts at the plain default",
+	);
+	assert.equal(budget.hardQuotaFailureCount, 1);
+	assert.equal(budget.transientFailureCount, 3);
+});
+
+test("each default escalates on failures of its own kind only", () => {
+	const throttle: Classification = { kind: "transient", detail: "rate limited" };
+	const budget: Classification = { kind: "hard-quota", detail: "quota or credit exhausted" };
+
+	let entry = nextCooldown(budget, undefined, DEFAULTS, NOW);
+	assert.equal(entry.blockedUntil - NOW, DEFAULTS.defaultCooldownMs.hardQuota);
+	entry = nextCooldown(budget, entry, DEFAULTS, NOW);
+	assert.equal(entry.blockedUntil - NOW, MAX_COOLDOWN_MS, "budget failures escalate: 6h x 5 is past the 24h ceiling");
+
+	// A throttle after two budget failures is still a throttle: one minute, not the six
+	// hours the shared counter used to make of it.
+	const mixed = nextCooldown(throttle, entry, DEFAULTS, NOW);
+	assert.equal(mixed.blockedUntil - NOW, DEFAULTS.defaultCooldownMs.transient);
+	assert.equal(mixed.failureCount, 3, "the total still counts every failure");
+});
+
+test("a record written before the counts were split reads as no failures of either kind", () => {
+	// State files outlive an upgrade, and a tolerant reader is the whole point: a legacy
+	// entry restarts the escalation rather than being taken for a maximal one.
+	const legacy: CooldownEntry = {
+		blockedUntil: NOW - 1,
+		reason: "transient",
+		source: "default",
+		detail: "rate limited",
+		failureCount: 9,
+		lastFailureAt: NOW - 1000,
+	};
+	const entry = nextCooldown({ kind: "transient", detail: "rate limited" }, legacy, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil - NOW, DEFAULTS.defaultCooldownMs.transient);
+	assert.equal(entry.failureCount, 10);
+});
+
 test("blocked means blocked until the moment passes", () => {
 	const entry: CooldownEntry = {
 		blockedUntil: NOW + 1000,

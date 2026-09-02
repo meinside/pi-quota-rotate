@@ -35,6 +35,13 @@ const ESCALATION = [1, 5, 30, 360] as const;
  * and jump straight to the 24h clamp, holding a model long after its quota had
  * reset. Only failures that named a long window may lengthen the guess about
  * that window.
+ *
+ * The same separation applies to the two defaults. A failure the provider dated
+ * itself escalates nothing, but it is still a failure, so counting every one of
+ * them towards both defaults made three stated per-minute throttles push the
+ * *first* undated budget failure to `hardQuota * 360` — the 24h clamp — and a
+ * single throttle after a few budget failures into a six-hour hold. Each default
+ * escalates on failures of its own kind only.
  */
 export function nextCooldown(
 	classification: Classification,
@@ -45,6 +52,8 @@ export function nextCooldown(
 	const kind: Kind = classification.kind;
 	const failureCount = (previous?.failureCount ?? 0) + 1;
 	const periodicFailureCount = (previous?.periodicFailureCount ?? 0) + (classification.periodic ? 1 : 0);
+	const transientFailureCount = (previous?.transientFailureCount ?? 0) + (kind === "transient" ? 1 : 0);
+	const hardQuotaFailureCount = (previous?.hardQuotaFailureCount ?? 0) + (kind === "hard-quota" ? 1 : 0);
 
 	let source: CooldownSource = "default";
 	let ms: number;
@@ -61,9 +70,10 @@ export function nextCooldown(
 				source = "default";
 			}
 		}
+	} else if (kind === "hard-quota") {
+		ms = config.defaultCooldownMs.hardQuota * escalationFactor(hardQuotaFailureCount);
 	} else {
-		const base = kind === "hard-quota" ? config.defaultCooldownMs.hardQuota : config.defaultCooldownMs.transient;
-		ms = base * escalationFactor(failureCount);
+		ms = config.defaultCooldownMs.transient * escalationFactor(transientFailureCount);
 	}
 
 	return {
@@ -73,6 +83,8 @@ export function nextCooldown(
 		detail: classification.detail,
 		failureCount,
 		periodicFailureCount,
+		transientFailureCount,
+		hardQuotaFailureCount,
 		lastFailureAt: now,
 	};
 }

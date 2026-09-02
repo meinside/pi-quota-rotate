@@ -40,6 +40,17 @@ export interface CooldownEntry {
 	 * this was split out, which reads as "no periodic failure seen yet".
 	 */
 	periodicFailureCount?: number;
+	/**
+	 * Failures of each kind, counted separately for the same reason
+	 * `periodicFailureCount` is: the escalating default for one kind must not be
+	 * moved on by failures of the other. A model answers per-minute throttles far
+	 * more often than it exhausts a budget — and often with a delay of its own, so
+	 * those failures never escalated anything — yet counting them made the first
+	 * budget failure without a stated reset start at the 24h ceiling. Absent on
+	 * records written before this was split out, which reads as "none seen yet".
+	 */
+	transientFailureCount?: number;
+	hardQuotaFailureCount?: number;
 	lastFailureAt: number;
 }
 

@@ -232,7 +232,12 @@ const INFRASTRUCTURE = pattern([
 export interface ClassifyInput {
 	/** Assistant `errorMessage`, exactly as pi finalized it. */
 	errorMessage: string;
-	/** HTTP status observed for the failing request, when the provider exposed one. */
+	/**
+	 * HTTP status observed for the failing request, when the provider exposed one.
+	 * Only an error status is evidence: pi reports a response status on the success
+	 * path, so a leftover `200` must not be preferred over the status pi wrote into
+	 * the error text itself.
+	 */
 	status?: number;
 	/** `Retry-After`, as sent by the provider. */
 	retryAfterMs?: number;
@@ -250,7 +255,7 @@ export function classifyQuota(input: ClassifyInput): Classification {
 	const { core } = splitAnnotations(input.errorMessage);
 	if (core.length === 0) return { kind: "other", detail: "no error text" };
 
-	const status = input.status ?? extractStatus(core);
+	const status = errorStatus(input.status) ?? extractStatus(core);
 	const fields = extractFields(core);
 	const haystack = `${core}\n${fields}`;
 
@@ -288,9 +293,13 @@ export function classifyQuota(input: ClassifyInput): Classification {
 	return { kind: "other", detail: "unrecognized" };
 }
 
+function errorStatus(status: number | undefined): number | undefined {
+	return status !== undefined && status >= 400 ? status : undefined;
+}
+
 function matchesAny(text: string, patterns: string[]): boolean {
 	for (const raw of patterns) {
-		if (raw.length === 0) continue;
+		if (typeof raw !== "string" || raw.length === 0) continue;
 		try {
 			if (new RegExp(raw, "iu").test(text)) return true;
 		} catch {

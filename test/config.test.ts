@@ -55,6 +55,15 @@ test("malformed values are ignored rather than accepted", () => {
 	assert.equal(config.defaultCooldownMs.hardQuota, 1000);
 });
 
+test("only string patterns survive the merge, because every one of them reaches new RegExp", () => {
+	const config = mergeConfig({
+		classify: { hardQuota: ["BudgetDepleted", null as never, 7 as never], transient: [{} as never] },
+	});
+
+	assert.deepEqual(config.classify.hardQuota, ["BudgetDepleted"]);
+	assert.deepEqual(config.classify.transient, []);
+});
+
 test("the resume policy defaults to continuing and accepts the documented values", () => {
 	assert.equal(DEFAULTS.resume, "always");
 	for (const policy of ["always", "ask", "unless-tools-ran", "never"] as const) {
