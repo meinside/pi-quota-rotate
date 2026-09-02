@@ -94,11 +94,70 @@ test("a daily limit that keeps failing escalates past the floor", () => {
 		source: "default",
 		detail: "daily or monthly limit reached",
 		failureCount: 1,
+		periodicFailureCount: 1,
 		lastFailureAt: NOW - DEFAULTS.periodicFloorMs,
 	};
 	const entry = nextCooldown(classification, previous, DEFAULTS, NOW);
 
 	assert.equal(entry.blockedUntil, NOW + 5 * DEFAULTS.periodicFloorMs, "the guess converges instead of repeating");
+	assert.equal(entry.periodicFailureCount, 2);
+});
+
+test("short throttles do not inflate the first daily-limit cooldown", () => {
+	// Observed against Google's free tier: the same model answers some 429s with a
+	// seconds-long delay and no per-day evidence, and names the daily quota only
+	// later. Escalating the floor by those earlier throttles made the *first* real
+	// daily failure jump straight to 15h, long past the point the quota had reset.
+	const throttle: Classification = {
+		kind: "hard-quota",
+		detail: "quota or credit exhausted",
+		retryAfterMs: 46_000,
+		retryAfterSource: "body",
+	};
+	let entry = nextCooldown(throttle, undefined, DEFAULTS, NOW);
+	entry = nextCooldown(throttle, entry, DEFAULTS, NOW);
+	assert.equal(entry.failureCount, 2, "the throttles are still counted");
+	assert.equal(entry.blockedUntil, NOW + 47_000, "and are still held for the provider's delay");
+
+	const daily = nextCooldown({ ...throttle, periodic: true }, entry, DEFAULTS, NOW);
+
+	assert.equal(
+		daily.blockedUntil,
+		NOW + DEFAULTS.periodicFloorMs,
+		"the first daily failure starts at the floor, not at the throttles' escalation",
+	);
+	assert.equal(daily.failureCount, 3);
+	assert.equal(daily.periodicFailureCount, 1);
+});
+
+test("the periodic escalation counts only the failures that named a long window", () => {
+	const throttle: Classification = {
+		kind: "transient",
+		detail: "rate limited",
+		retryAfterMs: 20_000,
+		retryAfterSource: "body",
+	};
+	const daily: Classification = {
+		kind: "hard-quota",
+		detail: "daily or monthly limit reached",
+		retryAfterMs: 46_000,
+		retryAfterSource: "body",
+		periodic: true,
+	};
+
+	let entry = nextCooldown(daily, undefined, DEFAULTS, NOW);
+	const floors: number[] = [entry.blockedUntil - NOW];
+	for (let i = 0; i < 3; i++) {
+		// A throttle between two daily failures must not move the daily escalation on.
+		entry = nextCooldown(throttle, entry, DEFAULTS, NOW);
+		entry = nextCooldown(daily, entry, DEFAULTS, NOW);
+		floors.push(entry.blockedUntil - NOW);
+	}
+
+	const floor = DEFAULTS.periodicFloorMs;
+	assert.deepEqual(floors, [floor, 5 * floor, 30 * floor, MAX_COOLDOWN_MS], "1x, 5x, 30x, then the 24h clamp");
+	assert.equal(entry.periodicFailureCount, 4);
+	assert.equal(entry.failureCount, 7, "the total still counts every failure");
 });
 
 test("repeated failures without a stated delay escalate the guess", () => {

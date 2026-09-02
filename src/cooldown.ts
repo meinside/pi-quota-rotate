@@ -28,6 +28,13 @@ const ESCALATION = [1, 5, 30, 360] as const;
  * chain a minute later, so rotation ping-pongs between the first two entries
  * instead of moving down the list. The provider's number is still a floor for
  * when we may retry; it is not accepted as a ceiling.
+ *
+ * That floor escalates on its own counter. The same model also answers ordinary
+ * per-minute throttles, and those arrive far more often; counting them towards
+ * the daily guess made the first genuine daily failure inherit their escalation
+ * and jump straight to the 24h clamp, holding a model long after its quota had
+ * reset. Only failures that named a long window may lengthen the guess about
+ * that window.
  */
 export function nextCooldown(
 	classification: Classification,
@@ -37,6 +44,7 @@ export function nextCooldown(
 ): CooldownEntry {
 	const kind: Kind = classification.kind;
 	const failureCount = (previous?.failureCount ?? 0) + 1;
+	const periodicFailureCount = (previous?.periodicFailureCount ?? 0) + (classification.periodic ? 1 : 0);
 
 	let source: CooldownSource = "default";
 	let ms: number;
@@ -46,7 +54,7 @@ export function nextCooldown(
 		// A second of slack, so the next attempt lands after the window rather than on it.
 		ms = classification.retryAfterMs + 1000;
 		if (classification.periodic) {
-			const floor = config.periodicFloorMs * escalationFactor(failureCount);
+			const floor = config.periodicFloorMs * escalationFactor(periodicFailureCount);
 			// Reported as a guess, because past this point it is ours and not the provider's.
 			if (floor > ms) {
 				ms = floor;
@@ -64,6 +72,7 @@ export function nextCooldown(
 		source,
 		detail: classification.detail,
 		failureCount,
+		periodicFailureCount,
 		lastFailureAt: now,
 	};
 }

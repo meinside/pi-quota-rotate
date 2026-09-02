@@ -32,6 +32,14 @@ export interface CooldownEntry {
 	source: CooldownSource;
 	detail: string;
 	failureCount: number;
+	/**
+	 * Failures that named a per-day or per-month window, counted separately from
+	 * `failureCount`. A provider mixes both shapes on one model — a per-minute
+	 * throttle and an exhausted daily budget — and only the latter says anything
+	 * about how long the daily guess should be. Absent on records written before
+	 * this was split out, which reads as "no periodic failure seen yet".
+	 */
+	periodicFailureCount?: number;
 	lastFailureAt: number;
 }
 
