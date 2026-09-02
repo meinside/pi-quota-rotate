@@ -119,6 +119,13 @@ window, the stated delay is treated as a lower bound and the model is set aside
 for at least `periodicFloorMs` (shown as an estimate, `~`, in `/quota`). Nothing
 else is affected: a per-minute throttle keeps the provider's own delay.
 
+Repeating that failure lengthens the guess (`periodicFloorMs`, then 5x, 30x, and
+a 24h ceiling), because the provider never says when the window actually rolls
+over. Only failures that named a long window count towards it: the same model
+also answers ordinary per-minute throttles, and letting those escalate the daily
+guess made the first genuine daily failure start at 15h and hold the model long
+after its quota had reset.
+
 On top of that, a model that already failed during the current run is not tried
 again in that run even if its cooldown expires meanwhile — `/quota` shows it as
 `↺ tried this run`. Waiting a cooldown out (`waitAndResume`) clears that, since
