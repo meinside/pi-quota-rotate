@@ -71,6 +71,17 @@ test("an HTTP status alone is enough to classify", () => {
 	assert.equal(classifyQuota({ errorMessage: "no details", status: 403 }).kind, "other");
 });
 
+test("a status from a request that succeeded is not evidence about a later failure", () => {
+	// pi reports a provider response only once the call came back without throwing, so
+	// the last status seen is usually a 200 from an earlier request. Preferring it hid
+	// the status pi had written into the error text itself.
+	const thin = '402: {"error":{"message":"Insufficient funds"}}';
+	assert.equal(classifyQuota({ errorMessage: thin }).kind, "hard-quota", "the 402 is all there is to go on");
+	assert.equal(classifyQuota({ errorMessage: thin, status: 200 }).kind, "hard-quota");
+	assert.equal(classifyQuota({ errorMessage: BAD_KEY, status: 200 }).kind, "other", "and the auth rules still apply");
+	assert.equal(classifyQuota({ errorMessage: thin, status: 429 }).kind, "transient", "a real error status still wins");
+});
+
 test("an auth failure is never rotated on, even when it mentions quota", () => {
 	const text = '403: {"error":{"message":"Permission denied for quota project"}}';
 	assert.equal(classifyQuota({ errorMessage: text }).kind, "other");
@@ -106,6 +117,13 @@ test("user patterns extend classification", () => {
 test("an unusable user pattern does not break classification", () => {
 	const result = classifyQuota({ errorMessage: OPENAI_QUOTA, extra: { hardQuota: ["("], transient: [] } });
 	assert.equal(result.kind, "hard-quota");
+
+	// A hand-written config file can hold anything at all, and a thrown TypeError here
+	// would lose the classification of a real failure.
+	assert.equal(
+		classifyQuota({ errorMessage: OPENAI_QUOTA, extra: { hardQuota: [null as never], transient: [42 as never] } }).kind,
+		"hard-quota",
+	);
 });
 
 test("annotations added by other extensions are stripped before classification", () => {

@@ -126,6 +126,13 @@ also answers ordinary per-minute throttles, and letting those escalate the daily
 guess made the first genuine daily failure start at 15h and hold the model long
 after its quota had reset.
 
+The two `defaultCooldownMs` guesses are kept apart in the same way, and for the
+same reason: each escalates on failures of its own kind only. A model that
+answered three per-minute throttles has not said anything about its daily budget,
+so the first budget failure that comes with no reset time starts at
+`defaultCooldownMs.hardQuota` rather than at the 24h ceiling — and a throttle
+arriving after a few budget failures is still held for a minute, not six hours.
+
 On top of that, a model that already failed during the current run is not tried
 again in that run even if its cooldown expires meanwhile — `/quota` shows it as
 `↺ tried this run`. Waiting a cooldown out (`waitAndResume`) clears that, since
@@ -160,7 +167,7 @@ side effects.
 |---|---|
 | `/quota` | Show the chain, each model's state, and where rotation currently sits |
 | `/quota off` · `/quota on` | Pause or resume automatic rotation for this session |
-| `/quota reset [provider/model]` | Clear a cooldown you know has expired (all of them with no argument) |
+| `/quota reset [provider/model]` | Clear a cooldown you know has expired (all of them with no argument; a model with nothing recorded is reported, not silently "cleared") |
 | `/quota unmatched` | List error shapes no pattern recognized, most frequent first |
 
 ```
@@ -211,6 +218,10 @@ classification so they cannot skew it.
 The rest follows from those:
 
 - **Classification** works on the error text, the HTTP status, and `Retry-After`.
+  A status is only taken from the response that actually failed: pi reports a
+  provider response once the call came back without throwing, so the last status
+  it saw is usually a `200` from an earlier request, and reading that as evidence
+  would hide the status pi wrote into the error text itself.
   Provider-specific knowledge is deliberately thin: pi reaches dozens of providers
   through only a handful of error body shapes, and the fields worth reading
   (`error.type`, `error.status`, `error.code`, `retryDelay`) are the same names at
@@ -226,7 +237,8 @@ The rest follows from those:
   would never count the failure.
 - **Cooldowns are estimates.** Providers rarely report remaining quota, so a
   model that just failed is set aside for as long as it said to wait, or for a
-  default that grows on repeated failures (1 min → 5 → 30 → 6 h). A wrong guess
+  default that grows on repeated failures of the same kind (1 min → 5 → 30 → 6 h).
+  A wrong guess
   costs one wasted request, which is the reason estimating is acceptable here.
   A provider-stated wait is never shortened; it is only ever extended, and only
   when the same error calls the limit daily or monthly.

@@ -45,6 +45,13 @@ Breaking any of these is a behaviour change, not a refactor:
   A stated wait may be *extended* when the same error calls the limit daily or
   monthly (`periodicFloorMs`), because providers do answer a per-day quota with
   "retry in 46s"; it is never shortened.
+- **Each escalating guess counts only its own failures.** `periodicFloorMs` and
+  both `defaultCooldownMs` guesses escalate on failures of their own kind
+  (`periodicFailureCount`, `transientFailureCount`, `hardQuotaFailureCount`);
+  `failureCount` is the total and escalates nothing. One shared counter means the
+  stated per-minute throttles a model answers all day push its first undated
+  budget failure straight to the 24h ceiling, and a throttle after a few budget
+  failures into a six-hour hold.
 - **Only models from the user's chain** (config `chain`, else scoped models).
   Never fall back to the whole catalogue.
 - **Logic stays out of `src/index.ts`.** That file is the only one that touches
@@ -59,6 +66,13 @@ Breaking any of these is a behaviour change, not a refactor:
   listens and is lost. Defer such records to `before_agent_start`.
 - `ctx.ui.confirm()` returns `false` on timeout, so it cannot express "nobody
   answered, carry on". Use `ctx.ui.select()` where a timeout must mean proceed.
+- `after_provider_response` fires only when the provider call returned without
+  throwing, and some apis never fire it at all, so by the time a failure is
+  classified the last status seen is usually a `200` from an earlier request.
+  Only an error status is passed to `classifyQuota()`; a success status would
+  suppress the status pi wrote into the error text.
+- `pi.sendMessage()` reports a delivery failure to pi, not to the caller, so the
+  `try/catch` around it only covers a synchronous refusal.
 - `test/pi-parity.test.ts` compares `piWillRetry()` with pi's own classifier. If
   a pi upgrade breaks it, sync the pattern lists in `src/classify.ts`. Do not
   loosen the test: it only guards status wording, and that is the point.

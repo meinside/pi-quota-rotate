@@ -88,7 +88,7 @@ export function mergeConfig(...layers: Partial<Config>[]): Config {
 	const merged: Config = structuredClone(DEFAULTS);
 	for (const layer of layers) {
 		if (typeof layer.enabled === "boolean") merged.enabled = layer.enabled;
-		if (Array.isArray(layer.chain)) merged.chain = layer.chain.filter((entry) => typeof entry === "string");
+		if (Array.isArray(layer.chain)) merged.chain = layer.chain.filter(isString);
 		if (typeof layer.waitAndResume === "boolean") merged.waitAndResume = layer.waitAndResume;
 		if (isPositive(layer.maxRotationsPerRun)) merged.maxRotationsPerRun = layer.maxRotationsPerRun;
 		if (typeof layer.resume === "string" && RESUME_POLICIES.includes(layer.resume)) merged.resume = layer.resume;
@@ -104,11 +104,17 @@ export function mergeConfig(...layers: Partial<Config>[]): Config {
 			}
 		}
 		if (layer.classify) {
-			if (Array.isArray(layer.classify.hardQuota)) merged.classify.hardQuota = layer.classify.hardQuota.slice();
-			if (Array.isArray(layer.classify.transient)) merged.classify.transient = layer.classify.transient.slice();
+			// Both lists reach `new RegExp`, so anything that is not a string is dropped
+			// here rather than defended against at every use.
+			if (Array.isArray(layer.classify.hardQuota)) merged.classify.hardQuota = layer.classify.hardQuota.filter(isString);
+			if (Array.isArray(layer.classify.transient)) merged.classify.transient = layer.classify.transient.filter(isString);
 		}
 	}
 	return merged;
+}
+
+function isString(value: unknown): value is string {
+	return typeof value === "string";
 }
 
 function isPositive(value: unknown): value is number {
