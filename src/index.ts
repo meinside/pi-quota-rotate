@@ -22,11 +22,11 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { EntryRenderer, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Text } from "@earendil-works/pi-tui";
-import { chainFromModels, keyOf, pickNext, resolveChain, stateOf } from "./chain.ts";
+import { chainFromModels, keyOf, pickNext, resolveChain, stateOf, unresolvedPatterns } from "./chain.ts";
 import { classifyQuota, normalizeForDedup, piWillRetry, splitAnnotations } from "./classify.ts";
 import { ASK_TIMEOUT_MS, DEFAULTS, FAILURE_MEMORY_MS, loadConfig, stateDir } from "./config.ts";
 import { earliestUnblockAt, isBlocked, nextCooldown, pruneCooldowns } from "./cooldown.ts";
-import { parseRetryAfterHeader } from "./duration.ts";
+import { parseRateLimitResetHeaders, parseRetryAfterHeader } from "./duration.ts";
 import { judgeManualOverride, noteManualSelection, overrideHoldsUntil, spendException } from "./override.ts";
 import type { ManualOverride } from "./override.ts";
 import { isMutatingTool, resumeAction, resumeInstruction } from "./policy.ts";
@@ -79,6 +79,17 @@ export default function (pi: ExtensionAPI) {
 	let store: StateStore | undefined;
 	let pending: PendingSwitch | undefined;
 	let lastResponse: { status: number; retryAfterMs?: number } | undefined;
+	/**
+	 * Window reset from the current request's response headers.
+	 *
+	 * Kept separately from `lastResponse` because it is retained for a response that
+	 * *succeeded*, which the status deliberately is not. A gateway can answer 200,
+	 * start streaming and only then report a rate limit inside the stream (OpenRouter
+	 * documents exactly this), and the headers of that 200 are the only statement of
+	 * the window boundary that request will ever make. Cleared per request, so it
+	 * always belongs to the call that failed.
+	 */
+	let lastResetMs: number | undefined;
 	/**
 	 * Everything measured against the user's request rather than a single turn.
 	 * Kept in one place (`src/run.ts`) because our own continuation starts a new
@@ -175,11 +186,23 @@ export default function (pi: ExtensionAPI) {
 		store.fold(pruneCooldowns(snapshot.cooldowns, Date.now(), FAILURE_MEMORY_MS));
 
 		if (!config.enabled) return;
-		if (resolveCandidates(ctx).length === 0 && ctx.hasUI) {
+		const candidates = resolveCandidates(ctx);
+		if (candidates.length === 0 && ctx.hasUI) {
 			ctx.ui.notify(
 				'quota-rotate: no rotation chain. Set "chain" in quota-rotate.json or start pi with --models.',
 				"warning",
 			);
+		}
+		// A chain entry that matches no model is dropped silently by `resolveChain`, and
+		// the only symptom is rotation ending earlier than the configured chain implies.
+		if (config.chain.length > 0 && ctx.hasUI) {
+			const missing = unresolvedPatterns(config.chain, ctx.modelRegistry.getAll());
+			if (missing.length > 0) {
+				ctx.ui.notify(
+					`quota-rotate: ${missing.length} chain entr${missing.length === 1 ? "y" : "ies"} match no known model and will be skipped: ${missing.join(", ")}`,
+					"warning",
+				);
+			}
 		}
 		await preselect(ctx);
 		updateStatus(ctx);
@@ -269,15 +292,20 @@ export default function (pi: ExtensionAPI) {
 	 * later failure: keeping it would hide the status pi wrote into the error text.
 	 */
 	pi.on("after_provider_response", (event) => {
+		const now = Date.now();
 		lastResponse =
 			event.status >= 400
-				? { status: event.status, retryAfterMs: parseRetryAfterHeader(event.headers["retry-after"], Date.now()) }
+				? { status: event.status, retryAfterMs: parseRetryAfterHeader(event.headers["retry-after"], now) }
 				: undefined;
+		// Unlike the status, a window reset is kept whatever the status was: see
+		// `lastResetMs`.
+		lastResetMs = parseRateLimitResetHeaders(event.headers, now);
 	});
 
 	/** A new request makes any earlier response — and its `Retry-After` — irrelevant. */
 	pi.on("before_provider_request", () => {
 		lastResponse = undefined;
+		lastResetMs = undefined;
 	});
 
 	/**
@@ -308,6 +336,7 @@ export default function (pi: ExtensionAPI) {
 			errorMessage: fullText,
 			status,
 			retryAfterMs: lastResponse?.retryAfterMs,
+			resetMs: lastResetMs,
 			extra: config.classify,
 		});
 
@@ -372,7 +401,12 @@ export default function (pi: ExtensionAPI) {
 		if (verdict === "yield" && manualOverride) manualOverride = spendException(manualOverride);
 
 		if (!canRotate(run, config.maxRotationsPerRun)) {
-			const lines = formatBudgetSpent(run.rotations, config.maxRotationsPerRun, failure.key);
+			// The work stops here either way, but leaving the session *on* the exhausted model
+			// makes the user's next prompt spend a request rediscovering that. Stepping off it
+			// is not a rotation: nothing is continued, and the budget bounds how far one
+			// prompt may be carried, not where the session is parked when it stops.
+			const parkedOn = await park(ctx, failure.key);
+			const lines = formatBudgetSpent(run.rotations, config.maxRotationsPerRun, failure.key, parkedOn);
 			pi.appendEntry<ReportEntryData>(ENTRY_REPORT, { lines });
 			if (ctx.hasUI) {
 				ctx.ui.notify(`quota-rotate: rotation limit (${config.maxRotationsPerRun}) reached for this turn`, "warning");
@@ -420,13 +454,18 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Move off `fromKey` to the best usable candidate. Called after a failure and
-	 * again when a cooldown expires while waiting, so both paths behave alike.
+	 * Move off `fromKey` onto the best usable candidate, actually switching pi's
+	 * model. Shared by `switchAway` (which also counts the switch and continues the
+	 * work) and `park` (which does neither), so both retry a target that turns out
+	 * to have no credentials the same way, instead of one of them silently giving up
+	 * one candidate early.
+	 *
+	 * `retryTried` is only ever true for `switchAway`'s own wait-and-resume path: see
+	 * its callers.
 	 */
-	async function switchAway(ctx: ExtensionContext, fromKey: string, detail: string, retryTried = false): Promise<void> {
-		if (!store) return;
+	async function moveOff(ctx: ExtensionContext, fromKey: string, candidates: Candidate[], retryTried: boolean): Promise<Candidate | undefined> {
+		if (!store) return undefined;
 		const now = Date.now();
-		const candidates = resolveCandidates(ctx);
 		const target = pickNext({
 			chain: candidates,
 			currentKey: fromKey,
@@ -436,11 +475,7 @@ export default function (pi: ExtensionAPI) {
 			triedThisRun: retryTried ? undefined : run.tried,
 		});
 		const model = target ? findModel(ctx, target) : undefined;
-
-		if (!target || !model) {
-			announceExhausted(ctx, candidates, fromKey, detail);
-			return;
-		}
+		if (!target || !model) return undefined;
 
 		expectedSelfSwitch = target.key;
 		// pi recomputes the thinking level from the new model's own setting, which can
@@ -459,12 +494,28 @@ export default function (pi: ExtensionAPI) {
 				failureCount: 1,
 				lastFailureAt: now,
 			});
-			await switchAway(ctx, fromKey, detail, retryTried);
+			return moveOff(ctx, fromKey, candidates, retryTried);
+		}
+
+		pi.setThinkingLevel(thinkingLevel);
+		return target;
+	}
+
+	/**
+	 * Move off `fromKey` to the best usable candidate. Called after a failure and
+	 * again when a cooldown expires while waiting, so both paths behave alike.
+	 */
+	async function switchAway(ctx: ExtensionContext, fromKey: string, detail: string, retryTried = false): Promise<void> {
+		if (!store) return;
+		const candidates = resolveCandidates(ctx);
+		const target = await moveOff(ctx, fromKey, candidates, retryTried);
+		if (!target) {
+			announceExhausted(ctx, candidates, fromKey, detail);
 			return;
 		}
 
+		const now = Date.now();
 		run = noteRotation(run);
-		pi.setThinkingLevel(thinkingLevel);
 		pi.appendEntry<SwitchEntryData>(ENTRY_SWITCH, {
 			from: fromKey,
 			to: target.key,
@@ -476,6 +527,26 @@ export default function (pi: ExtensionAPI) {
 		clearWidget(ctx);
 		updateStatus(ctx);
 		await maybeResume(ctx, fromKey, target.key, detail);
+	}
+
+	/**
+	 * Leave the session on a usable model without continuing the work.
+	 *
+	 * Called when the run is over but the current model is known to be exhausted, so
+	 * the user's next prompt does not spend a request rediscovering that. Returns the
+	 * key it parked on, or undefined if nothing better was available and the session
+	 * was left where it was.
+	 *
+	 * Deliberately not a rotation: no continuation is sent and the budget is not
+	 * touched, because `maxRotationsPerRun` bounds how far one prompt may be carried,
+	 * not where the session sits once carrying it has stopped. Shares `moveOff` with
+	 * `switchAway`, so a target with no credentials is retried here too instead of
+	 * leaving the session on the exhausted model when a later candidate would work.
+	 */
+	async function park(ctx: ExtensionContext, fromKey: string): Promise<string | undefined> {
+		if (!store) return undefined;
+		const target = await moveOff(ctx, fromKey, resolveCandidates(ctx), false);
+		return target?.key;
 	}
 
 	/**

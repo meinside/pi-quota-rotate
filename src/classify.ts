@@ -20,7 +20,7 @@
  * it) but kept for piWillRetry (because pi matches the whole string).
  */
 
-import { parseDurationText, parseRetryAfterMsField } from "./duration.ts";
+import { parseDurationText, parseRateLimitResetField, parseRetryAfterMsField } from "./duration.ts";
 import type { Classification } from "./types.ts";
 
 // ---------------------------------------------------------------- annotations
@@ -241,6 +241,23 @@ export interface ClassifyInput {
 	status?: number;
 	/** `Retry-After`, as sent by the provider. */
 	retryAfterMs?: number;
+	/**
+	 * `X-RateLimit-Reset` from the response headers, already converted to a wait.
+	 *
+	 * Kept apart from `retryAfterMs` because it may come from a response that
+	 * *succeeded*: a gateway can start streaming with a 200 and only then report a
+	 * rate limit inside the stream, at which point the headers of that same 200 are
+	 * the only place the window boundary was ever stated. A reset describes the
+	 * window rather than this failure, so it is used only where a window is what we
+	 * are trying to measure (see `periodic` in `classifyQuota`).
+	 */
+	resetMs?: number;
+	/**
+	 * Clock used to turn an absolute reset epoch in the body into a wait. Defaults
+	 * to now; passed explicitly by tests so classification stays a pure function of
+	 * its input.
+	 */
+	now?: number;
 	/** Extra patterns from user config. */
 	extra?: { hardQuota: string[]; transient: string[] };
 }
@@ -272,18 +289,24 @@ export function classifyQuota(input: ClassifyInput): Classification {
 		// `periodic` says the *window* is known to be long, which is a different claim
 		// from "the budget is exhausted": a per-minute throttle can also be phrased as
 		// an exceeded quota. Only real evidence of a day/month window sets it.
+		const periodic = PERIODIC_LIMIT.test(haystack);
 		return {
 			kind: "hard-quota",
 			detail: "quota or credit exhausted",
-			...retryAfter,
-			periodic: PERIODIC_LIMIT.test(haystack),
+			...withReset(retryAfter, input.resetMs, periodic),
+			periodic,
 		};
 	}
 
 	const rateLimited = status === 429 || RATE_LIMIT.test(haystack) || matchesAny(haystack, extraTransient);
 	if (rateLimited) {
 		if (PERIODIC_LIMIT.test(haystack)) {
-			return { kind: "hard-quota", detail: "daily or monthly limit reached", ...retryAfter, periodic: true };
+			return {
+				kind: "hard-quota",
+				detail: "daily or monthly limit reached",
+				...withReset(retryAfter, input.resetMs, true),
+				periodic: true,
+			};
 		}
 		return { kind: "transient", detail: "rate limited", ...retryAfter };
 	}
@@ -309,10 +332,24 @@ function matchesAny(text: string, patterns: string[]): boolean {
 	return false;
 }
 
-function pickRetryAfter(
-	input: ClassifyInput,
-	haystack: string,
-): Pick<Classification, "retryAfterMs" | "retryAfterSource"> {
+type RetryAfter = Pick<Classification, "retryAfterMs" | "retryAfterSource">;
+
+/**
+ * Fall back to the window reset when the provider stated no wait for this failure.
+ *
+ * Only for a periodic limit, and only as a fallback. A reset can be read from a
+ * response that succeeded, so it may describe a per-minute window that has since
+ * rolled over; taking it for a short throttle would shorten a cooldown on stale
+ * evidence. For a day-long window it is the one number that is both available and
+ * correct, and `periodicFloorMs` still guards the case where it is too small.
+ */
+function withReset(stated: RetryAfter, resetMs: number | undefined, periodic: boolean): RetryAfter {
+	if (stated.retryAfterMs !== undefined) return stated;
+	if (!periodic || resetMs === undefined || resetMs <= 0) return stated;
+	return { retryAfterMs: resetMs, retryAfterSource: "header" };
+}
+
+function pickRetryAfter(input: ClassifyInput, haystack: string): RetryAfter {
 	if (input.retryAfterMs !== undefined) {
 		return { retryAfterMs: input.retryAfterMs, retryAfterSource: "header" };
 	}
@@ -320,6 +357,11 @@ function pickRetryAfter(
 	if (fromField !== undefined) return { retryAfterMs: fromField, retryAfterSource: "body" };
 	const fromText = parseDurationText(haystack);
 	if (fromText !== undefined) return { retryAfterMs: fromText, retryAfterSource: "body" };
+	// Last, because a reset states when the window ends rather than what this failure
+	// asks for: any explicit retry guidance above is the provider talking about *this*
+	// request and wins.
+	const fromReset = parseRateLimitResetField(haystack, input.now ?? Date.now());
+	if (fromReset !== undefined && fromReset > 0) return { retryAfterMs: fromReset, retryAfterSource: "body" };
 	return {};
 }
 

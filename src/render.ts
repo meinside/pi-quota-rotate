@@ -134,11 +134,22 @@ export function formatExhausted(rows: StatusRow[], now: number, waitAndResume: b
  *
  * A notification alone disappears; the transcript is where "why did it stop
  * there" is answered later.
+ *
+ * `parkedOn` is the model the session was left on when the exhausted one could be
+ * stepped off. Saying "stopped on <exhausted model>" while the session had in fact
+ * been moved would send the user to Ctrl+P for a switch that already happened.
  */
-export function formatBudgetSpent(rotations: number, max: number, currentKey: string): string[] {
+export function formatBudgetSpent(rotations: number, max: number, currentKey: string, parkedOn?: string): string[] {
+	if (parkedOn === undefined) {
+		return [
+			`⏸ rotation limit reached (${rotations}/${max}) — stopped on ${currentKey}`,
+			"   raise maxRotationsPerRun in quota-rotate.json, or say anything to carry on from here.",
+		];
+	}
 	return [
-		`⏸ rotation limit reached (${rotations}/${max}) — stopped on ${currentKey}`,
-		"   raise maxRotationsPerRun in quota-rotate.json, or say anything to carry on from here.",
+		`⏸ rotation limit reached (${rotations}/${max}) — ${currentKey} is exhausted, so the work stopped here`,
+		`   the session was moved to ${parkedOn}, so say anything to carry on from there.`,
+		"   raise maxRotationsPerRun in quota-rotate.json to let one request rotate further.",
 	];
 }
 

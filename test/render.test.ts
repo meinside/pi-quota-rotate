@@ -104,6 +104,17 @@ test("spending the rotation budget is recorded, not just flashed as a notificati
 	assert.match(lines.join("\n"), /maxRotationsPerRun/, "the way out is named");
 });
 
+test("a budget report that moved the session says where to, not to switch by hand", () => {
+	// Reporting "stopped on <exhausted model>" when the session had in fact been stepped
+	// off it sends the reader to Ctrl+P for a switch that already happened.
+	const lines = formatBudgetSpent(4, 4, "google/gemini-2.5-flash", "cerebras/qwen-3-coder").join("\n");
+
+	assert.match(lines, /rotation limit reached \(4\/4\)/);
+	assert.match(lines, /moved to cerebras\/qwen-3-coder/);
+	assert.doesNotMatch(lines, /stopped on google\/gemini-2\.5-flash/);
+	assert.match(lines, /maxRotationsPerRun/, "the way out is still named");
+});
+
 test("the exhausted panel says so when it will resume by itself", () => {
 	assert.match(formatExhausted(ROWS, NOW, true).join("\n"), /continuing automatically/);
 });

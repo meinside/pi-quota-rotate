@@ -53,6 +53,25 @@ test("a daily limit reported with a seconds-long delay is held for the floor ins
 	assert.equal(entry.source, "default", "the floor is our guess, not the provider's number");
 });
 
+test("a daily limit that states a long reset is held for exactly that, not the floor or the default", () => {
+	// The floor may only extend a stated wait, never replace one that is already longer.
+	// OpenRouter's free tier resets at a fixed daily boundary, so this number is both
+	// available and correct; the six-hour default would unblock the model hours early and
+	// the 30-minute floor would be worse still.
+	const classification: Classification = {
+		kind: "hard-quota",
+		detail: "daily or monthly limit reached",
+		retryAfterMs: 18 * 3_600_000,
+		retryAfterSource: "header",
+		periodic: true,
+	};
+	const entry = nextCooldown(classification, undefined, DEFAULTS, NOW);
+
+	assert.equal(entry.blockedUntil, NOW + 18 * 3_600_000 + 1000);
+	assert.equal(entry.source, "header", "the provider dated this one, so it is not a guess");
+	assert.notEqual(entry.blockedUntil, NOW + DEFAULTS.defaultCooldownMs.hardQuota);
+});
+
 test("a short throttle keeps the provider's delay even when it also mentions a quota", () => {
 	const classification: Classification = {
 		kind: "hard-quota",

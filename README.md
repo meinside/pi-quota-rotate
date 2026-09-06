@@ -78,7 +78,7 @@ the settings in a `quotaRotate` key.
 |---|---|---|
 | `enabled` | `true` | Turn the extension off without uninstalling it |
 | `chain` | `[]` | Rotation order as `provider/modelId`. A trailing `*` matches a model id prefix (`google/gemini-2.5-*`). Empty falls back to scoped models |
-| `maxRotationsPerRun` | `4` | Switches allowed per user prompt — counted across the continuations a switch triggers, so a chain longer than this stops partway and says so. Raise it to walk a longer chain in one turn |
+| `maxRotationsPerRun` | `4` | Switches allowed per user prompt — counted across the continuations a switch triggers, so a chain longer than this stops partway and says so. Raise it to walk a longer chain in one turn. When it runs out the session is still stepped off the exhausted model, so the next prompt does not spend a request rediscovering the limit |
 | `resume` | `"always"` | Whether a switch also continues the work: `"always"`, `"ask"`, `"unless-tools-ran"`, `"never"` (see below) |
 | `waitAndResume` | `false` | When every model is blocked, wait for the earliest cooldown to expire and continue automatically instead of stopping |
 | `defaultCooldownMs.transient` | `60000` | Assumed wait after a rate limit that came with no `Retry-After` |
@@ -217,11 +217,22 @@ classification so they cannot skew it.
 
 The rest follows from those:
 
-- **Classification** works on the error text, the HTTP status, and `Retry-After`.
+- **Classification** works on the error text, the HTTP status, `Retry-After` and
+  `X-RateLimit-Reset`.
   A status is only taken from the response that actually failed: pi reports a
   provider response once the call came back without throwing, so the last status
   it saw is usually a `200` from an earlier request, and reading that as evidence
   would hide the status pi wrote into the error text itself.
+  A *window reset* is the one exception kept from a successful response, because a
+  gateway can answer `200`, start streaming and only then report a rate limit
+  inside the stream — OpenRouter documents exactly this for its free tier — and the
+  headers of that `200` are the only place the window boundary was ever stated. It
+  is used only for a limit the error itself calls daily or monthly, and only when
+  the provider stated no wait for the failure, so a stale per-minute window can
+  never shorten a cooldown. A gateway that instead copies the same headers into
+  the *failing* response's own body (OpenRouter puts them under
+  `error.metadata.headers`) carries no such staleness, so that copy is read for
+  any failure, not only a periodic one.
   Provider-specific knowledge is deliberately thin: pi reaches dozens of providers
   through only a handful of error body shapes, and the fields worth reading
   (`error.type`, `error.status`, `error.code`, `retryDelay`) are the same names at

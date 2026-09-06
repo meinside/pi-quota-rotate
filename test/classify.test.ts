@@ -29,6 +29,18 @@ const SERVER_ERROR = '503: {"error":{"message":"Service Unavailable"}}';
 const GOOGLE_PER_MINUTE =
 	'429: {"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.\\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 10\\nPlease retry in 21.5s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generate_content_free_tier_requests","quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"21s"}]}}';
 
+const NOW = 1_800_000_000_000;
+
+/**
+ * OpenRouter, free model variant, daily cap. Two things make it its own case: the
+ * window is named only by the limit's id (`free-models-per-day`), and the reset is
+ * stated as an epoch in milliseconds rather than as a wait.
+ */
+const OPENROUTER_DAILY = `429: {"error":{"message":"Rate limit exceeded: free-models-per-day","code":429,"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"${NOW + 18 * 3_600_000}"}}}}`;
+
+/** The same limit hit mid-stream: no status, no headers, prose only. */
+const OPENROUTER_MID_STREAM = 'Provider returned error: Rate limit exceeded: free-models-per-day';
+
 test("the length of the window is judged on evidence, not on the word 'quota'", () => {
 	// Both bodies read "You exceeded your current quota" and both are hard-quota; only
 	// the quota id says whether the window is a day or a minute, and only the daily one
@@ -150,4 +162,46 @@ test("dedup keys collapse the variable parts of repeated failures", () => {
 	const first = normalizeForDedup('429: {"message":"try again in 12.5s","id":"3f2504e0-4f89-11d3-9a0c-0305e82c3301"}');
 	const second = normalizeForDedup('429: {"message":"try again in 41s","id":"7b1c9dd0-1111-22d3-9a0c-0305e82c3301"}');
 	assert.equal(first, second);
+});
+
+test("an OpenRouter free-tier daily cap is dated from its reset, not guessed", () => {
+	// The only number in the body is an epoch in milliseconds, nested under
+	// error.metadata.headers. Without reading it the cooldown falls back to the
+	// six-hour default, which unblocks the model long before midnight UTC and spends a
+	// request — and a slot of the rotation budget — rediscovering the same limit.
+	const result = classifyQuota({ errorMessage: OPENROUTER_DAILY, now: NOW });
+	assert.equal(result.kind, "hard-quota");
+	assert.equal(result.periodic, true, "free-models-per-day names the window");
+	assert.equal(result.retryAfterMs, 18 * 3_600_000);
+	assert.equal(result.retryAfterSource, "body");
+});
+
+test("a mid-stream rate limit still classifies with no status and no headers", () => {
+	// OpenRouter documents that a limit hit after streaming started arrives as an SSE
+	// error, so the HTTP status was already 200 and no error headers exist. The text is
+	// all there is, and it has to be enough to recognize the window.
+	const result = classifyQuota({ errorMessage: OPENROUTER_MID_STREAM, now: NOW });
+	assert.equal(result.kind, "hard-quota");
+	assert.equal(result.periodic, true);
+});
+
+test("a reset from the response headers dates a periodic limit that stated no wait", () => {
+	// The reset may come from a 200 that then failed mid-stream, so it describes the
+	// window rather than this failure. That is exactly what a per-day limit needs.
+	const dated = classifyQuota({ errorMessage: OPENROUTER_MID_STREAM, resetMs: 18 * 3_600_000, now: NOW });
+	assert.equal(dated.retryAfterMs, 18 * 3_600_000);
+	assert.equal(dated.retryAfterSource, "header");
+});
+
+test("a stale reset never shortens a stated wait, nor dates a short throttle", () => {
+	// Two ways the fallback could do harm, both refused: overruling the provider's own
+	// guidance for this request, and lending a possibly-rolled-over window boundary to a
+	// per-minute throttle, whose cooldown would then be wrong in the unsafe direction.
+	const stated = classifyQuota({ errorMessage: GROQ_DAILY, resetMs: 5_000, now: NOW });
+	assert.equal(stated.retryAfterMs, 41 * 60_000 + 30_000, "the body said how long to wait");
+	assert.equal(stated.retryAfterSource, "body");
+
+	const throttle = classifyQuota({ errorMessage: ANTHROPIC_RATE_LIMIT, resetMs: 30_000, now: NOW });
+	assert.equal(throttle.kind, "transient");
+	assert.equal(throttle.retryAfterMs, undefined, "a throttle is not a window");
 });

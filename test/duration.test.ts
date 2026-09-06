@@ -16,6 +16,9 @@ import {
 	formatClock,
 	formatDuration,
 	parseDurationText,
+	parseRateLimitReset,
+	parseRateLimitResetField,
+	parseRateLimitResetHeaders,
 	parseRetryAfterHeader,
 	parseRetryAfterMsField,
 } from "../src/duration.ts";
@@ -74,4 +77,46 @@ test("the clock is zero-padded so the status table stays aligned", () => {
 	const at = new Date(2030, 0, 2, 9, 5).getTime();
 	assert.equal(formatClock(at), "09:05");
 	assert.equal(formatDuration(59_999), "1m", "rounding never shows 0s left on a live cooldown");
+});
+
+test("a reset is read as an epoch or as a wait, whichever its magnitude says", () => {
+	// The unit of X-RateLimit-Reset is not standardized: OpenRouter and Cloudflare send
+	// epoch ms, GitHub-style APIs epoch seconds, OpenAI a duration, and some gateways a
+	// plain number of seconds. Misreading epoch ms as seconds parks a model for 55,000
+	// years; misreading a 60s wait as an epoch unblocks it immediately.
+	assert.equal(parseRateLimitReset(String(NOW + 3_600_000), NOW), 3_600_000, "epoch milliseconds");
+	assert.equal(parseRateLimitReset(String((NOW + 3_600_000) / 1000), NOW), 3_600_000, "epoch seconds");
+	assert.equal(parseRateLimitReset("60", NOW), 60_000, "too small to be an epoch, so it is a wait");
+	assert.equal(parseRateLimitReset("6m0s", NOW), 360_000, "a duration, as OpenAI sends it");
+	assert.equal(parseRateLimitReset(new Date(NOW + 120_000).toUTCString(), NOW), 120_000);
+});
+
+test("a window that already reset is no wait at all, not an unknown one", () => {
+	// undefined would fall through to the six-hour default and hold a model that is
+	// usable right now; 0 lets the caller's own floors decide.
+	assert.equal(parseRateLimitReset(String(NOW - 5_000), NOW), 0);
+	assert.equal(parseRateLimitReset("", NOW), undefined);
+	assert.equal(parseRateLimitReset(undefined, NOW), undefined);
+	assert.equal(parseRateLimitReset("soon", NOW), undefined);
+});
+
+test("a reset copied into the error body is found by its field name", () => {
+	// OpenRouter nests the headers under error.metadata.headers, so the number is only
+	// distinguishable from the token counts beside it by the key it sits under.
+	const body = `{"error":{"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Reset":"${NOW + 7_200_000}"}}}}`;
+	assert.equal(parseRateLimitResetField(body, NOW), 7_200_000);
+	assert.equal(parseRateLimitResetField('{"ratelimit-reset":"90"}', NOW), 90_000);
+	assert.equal(parseRateLimitResetField('{"Limit":100000,"Used":100000}', NOW), undefined);
+});
+
+test("the request-scoped reset header is preferred over the token one", () => {
+	// When both are present the limit that was hit is far more likely to be the request
+	// count, and the token window can be much further out.
+	assert.equal(
+		parseRateLimitResetHeaders({ "x-ratelimit-reset-tokens": "3600", "x-ratelimit-reset-requests": "30" }, NOW),
+		30_000,
+	);
+	assert.equal(parseRateLimitResetHeaders({ "x-ratelimit-reset": String(NOW + 60_000) }, NOW), 60_000);
+	assert.equal(parseRateLimitResetHeaders({ "retry-after": "30" }, NOW), undefined, "a different header entirely");
+	assert.equal(parseRateLimitResetHeaders({}, NOW), undefined);
 });
