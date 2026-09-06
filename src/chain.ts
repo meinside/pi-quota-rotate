@@ -81,6 +81,36 @@ function matchesModelId(id: string, pattern: string): boolean {
 	return id === pattern;
 }
 
+/**
+ * Chain patterns that matched no model at all.
+ *
+ * `resolveChain` drops them silently, which is right for it — a chain is a
+ * preference list and a missing model is not fatal — but silence is wrong for the
+ * user: a typo, a renamed model or a provider that is not configured removes an
+ * entry permanently, and the only symptom is rotation stopping earlier than the
+ * configured chain suggests it should. Reported once at startup so the chain the
+ * extension will actually use is knowable without reading `/quota`.
+ */
+export function unresolvedPatterns(patterns: string[], available: ModelLike[]): string[] {
+	const unresolved: string[] = [];
+	for (const raw of patterns) {
+		const pattern = raw.trim();
+		if (pattern.length === 0) continue;
+		const slash = pattern.indexOf("/");
+		if (slash <= 0 || slash === pattern.length - 1) {
+			unresolved.push(pattern);
+			continue;
+		}
+		const provider = pattern.slice(0, slash);
+		const modelPattern = pattern.slice(slash + 1);
+		const matched = available.some(
+			(model) => model.provider === provider && matchesModelId(model.id, modelPattern),
+		);
+		if (!matched) unresolved.push(pattern);
+	}
+	return unresolved;
+}
+
 export interface PickContext {
 	chain: Candidate[];
 	currentKey: string | undefined;

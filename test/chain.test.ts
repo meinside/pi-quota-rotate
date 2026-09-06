@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chainFromModels, keyOf, pickNext, resolveChain, stateOf } from "../src/chain.ts";
+import { chainFromModels, keyOf, pickNext, resolveChain, stateOf, unresolvedPatterns } from "../src/chain.ts";
 import type { ModelLike } from "../src/chain.ts";
 import type { CooldownEntry } from "../src/types.ts";
 
@@ -41,6 +41,30 @@ test("a trailing star expands to matching model ids in catalogue order", () => {
 
 test("patterns that match nothing, or name no provider, are dropped", () => {
 	assert.deepEqual(resolveChain(["gemini-2.5-flash", "nope/model", "", "google/"], CATALOGUE), []);
+});
+
+test("the patterns that were dropped can be named, so the silence is reportable", () => {
+	// `resolveChain` is right to drop them, but a typo or a renamed model then removes a
+	// chain entry permanently and the only symptom is rotation ending early.
+	assert.deepEqual(unresolvedPatterns(["gemini-2.5-flash", "nope/model", "google/"], CATALOGUE), [
+		"gemini-2.5-flash",
+		"nope/model",
+		"google/",
+	]);
+	assert.deepEqual(unresolvedPatterns(["google/gemini-2.5-*", "groq/llama-3.3-70b"], CATALOGUE), []);
+	assert.deepEqual(unresolvedPatterns(["", "   "], CATALOGUE), [], "blank lines are not a misconfiguration");
+});
+
+test("a model id containing a slash resolves against the first slash only", () => {
+	// OpenRouter ids are themselves paths, so splitting anywhere else silently removes
+	// every such entry from the chain.
+	const catalogue: ModelLike[] = [{ provider: "openrouter", id: "nvidia/nemotron-3-super-120b-a12b:free" }];
+	assert.deepEqual(
+		resolveChain(["openrouter/nvidia/nemotron-3-super-120b-a12b:free"], catalogue).map((c) => c.key),
+		["openrouter/nvidia/nemotron-3-super-120b-a12b:free"],
+	);
+	assert.deepEqual(unresolvedPatterns(["openrouter/nvidia/nemotron-3-super-120b-a12b:free"], catalogue), []);
+	assert.deepEqual(resolveChain(["openrouter/nvidia/*"], catalogue).length, 1);
 });
 
 test("duplicates keep their first position", () => {

@@ -1,10 +1,11 @@
 /**
  * Duration parsing.
  *
- * Providers express "come back later" in three ways: a `Retry-After` header
+ * Providers express "come back later" in four ways: a `Retry-After` header
  * (seconds or an HTTP date), a duration inside the error body (`"38s"`,
- * `"1m30s"`), or a number of milliseconds (`retry_after_ms`). All three land
- * here so the rest of the code only ever sees milliseconds.
+ * `"1m30s"`), a number of milliseconds (`retry_after_ms`), or the absolute
+ * moment the window resets (`X-RateLimit-Reset`). All four land here so the rest
+ * of the code only ever sees milliseconds.
  */
 
 const HOUR_MS = 3_600_000;
@@ -40,6 +41,25 @@ export function parseRetryAfterHeader(value: string | undefined, now: number): n
 
 const DURATION_RE = /(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hours?)(?![a-z])/giu;
 
+/**
+ * Sum every `<number><unit>` component in a string, or undefined if there is
+ * none. Shared by the two callers that need it for opposite reasons: free-form
+ * prose, where a hint must be found first, and a header whose whole value is the
+ * duration (`6m0s`).
+ */
+function sumDurationComponents(text: string): number | undefined {
+	let total = 0;
+	let matched = false;
+	for (const match of text.matchAll(DURATION_RE)) {
+		const amount = Number(match[1]);
+		const unit = UNIT_MS[(match[2] ?? "").toLowerCase()];
+		if (!Number.isFinite(amount) || unit === undefined) continue;
+		total += amount * unit;
+		matched = true;
+	}
+	return matched ? Math.round(total) : undefined;
+}
+
 const UNIT_MS: Record<string, number> = {
 	ms: 1,
 	millisecond: 1,
@@ -69,17 +89,7 @@ const UNIT_MS: Record<string, number> = {
 export function parseDurationText(text: string): number | undefined {
 	const hint = findRetryHint(text);
 	if (!hint) return undefined;
-
-	let total = 0;
-	let matched = false;
-	for (const match of hint.matchAll(DURATION_RE)) {
-		const amount = Number(match[1]);
-		const unit = UNIT_MS[(match[2] ?? "").toLowerCase()];
-		if (!Number.isFinite(amount) || unit === undefined) continue;
-		total += amount * unit;
-		matched = true;
-	}
-	return matched ? Math.round(total) : undefined;
+	return sumDurationComponents(hint);
 }
 
 const RETRY_HINT_RE =
@@ -98,6 +108,85 @@ export function parseRetryAfterMsField(text: string): number | undefined {
 	if (!match?.[1]) return undefined;
 	const ms = Number(match[1]);
 	return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Smallest value treated as an absolute epoch rather than a delta. Epoch seconds
+ * passed 1e9 in 2001 and reach 1e10 in 2286, so anything above this is a date
+ * and anything below it is a number of seconds to wait.
+ */
+const EPOCH_SECONDS_FLOOR = 1e9;
+/** Above this an epoch is in milliseconds: epoch ms passed 1e11 in 1973. */
+const EPOCH_MS_FLOOR = 1e11;
+
+/**
+ * How long until a rate-limit window resets, from a value that may be an absolute
+ * epoch or a wait.
+ *
+ * `X-RateLimit-Reset` has no single meaning across gateways: OpenRouter and
+ * Cloudflare send epoch milliseconds, GitHub-style APIs send epoch seconds,
+ * OpenAI sends a duration (`6m0s`), and some send plain seconds to wait. The
+ * magnitude separates the epochs from the deltas, which is unambiguous for any
+ * date this code will ever see.
+ *
+ * A window that has already reset yields 0 rather than undefined: "no wait
+ * needed" is an answer, and the caller's floors decide what to do with it.
+ */
+export function parseRateLimitReset(value: string | undefined, now: number): number | undefined {
+	if (!value) return undefined;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return undefined;
+
+	if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+		const amount = Number(trimmed);
+		if (!Number.isFinite(amount)) return undefined;
+		if (amount >= EPOCH_MS_FLOOR) return Math.max(Math.round(amount - now), 0);
+		if (amount >= EPOCH_SECONDS_FLOOR) return Math.max(Math.round(amount * 1000 - now), 0);
+		return Math.round(amount * 1000);
+	}
+
+	const duration = sumDurationComponents(trimmed);
+	if (duration !== undefined) return duration;
+
+	const date = Date.parse(trimmed);
+	if (Number.isNaN(date)) return undefined;
+	return Math.max(date - now, 0);
+}
+
+/**
+ * `X-RateLimit-Reset` copied into the error body, which is where OpenRouter puts
+ * it (`error.metadata.headers`). Matched on the field name so the bare number
+ * cannot be confused with the token counts around it.
+ */
+const RESET_FIELD_RE = /"?x?-?rate[_-]?limit[_-]?reset(?:[_-](?:requests|tokens))?"?\s*[:=]\s*"?([^",}\s]+)"?/iu;
+
+export function parseRateLimitResetField(text: string, now: number): number | undefined {
+	const match = RESET_FIELD_RE.exec(text);
+	return match?.[1] === undefined ? undefined : parseRateLimitReset(match[1], now);
+}
+
+/**
+ * Header names gateways use for the window reset, in the order they are trusted.
+ * The request-scoped ones come first: when both are present, the limit that was
+ * hit is far more likely to be the request count than the token budget.
+ */
+const RESET_HEADERS = [
+	"x-ratelimit-reset",
+	"ratelimit-reset",
+	"x-ratelimit-reset-requests",
+	"x-ratelimit-reset-tokens",
+] as const;
+
+/** First usable window reset among the response headers, as a wait in milliseconds. */
+export function parseRateLimitResetHeaders(
+	headers: Record<string, string | undefined>,
+	now: number,
+): number | undefined {
+	for (const name of RESET_HEADERS) {
+		const parsed = parseRateLimitReset(headers[name], now);
+		if (parsed !== undefined) return parsed;
+	}
+	return undefined;
 }
 
 /** Human-readable duration for the UI: `4m`, `2h 30m`, `18s`. */
